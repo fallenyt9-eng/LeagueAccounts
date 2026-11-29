@@ -402,7 +402,8 @@ impl RankFetcher {
         rank.level = self.parse_level_from_opgg(&soup, &decoded_payload);
         rank.ranked_stats = meta_description(&soup).and_then(|text| parse_ranked_stats(&text));
         rank.flex = flex;
-        rank.recent_games = parse_recent_games(&soup, body);
+        rank.recent_games = parse_recent_games(&soup, body, games::SOLO_QUEUE);
+        rank.flex_recent_games = parse_recent_games(&soup, body, games::FLEX_QUEUE);
         let (reached, finished) = self.parse_last_season_from_opgg(&decoded_payload);
         rank.reached_last_season = reached;
         rank.finished_last_season = finished;
@@ -817,7 +818,7 @@ fn parse_ranked_stats(description: &str) -> Option<RankedStats> {
     })
 }
 
-fn parse_recent_games(soup: &Html, body: &str) -> Option<Vec<RecentGame>> {
+fn parse_recent_games(soup: &Html, body: &str, queue: &str) -> Option<Vec<RecentGame>> {
     static VERSION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"meta/images/lol/(?P<version>\d+\.\d+\.\d+)/champion/")
             .expect("valid OP.GG champion asset version regex")
@@ -834,13 +835,14 @@ fn parse_recent_games(soup: &Html, body: &str) -> Option<Vec<RecentGame>> {
         let document = serde_json::from_str::<serde_json::Value>(&source).ok()?;
         recent_games_list(&document).map(|items| items.to_vec())
     })?;
-    Some(items.iter().take(10).filter_map(|entry| {
+    let games: Vec<_> = items.iter().filter_map(|entry| {
         let game = entry.get("item")?;
         let properties = game.get("additionalProperty")?.as_array()?;
         let property = |name: &str| properties.iter()
             .find(|property| property.get("name").and_then(serde_json::Value::as_str) == Some(name))
             .and_then(|property| property.get("value"))
             .and_then(serde_json::Value::as_str);
+        if property("queueType")? != queue { return None; }
         let champion = property("champion")?.trim();
         let won = match property("result")?.to_ascii_uppercase().as_str() {
             "WIN" => true,
@@ -853,7 +855,10 @@ fn parse_recent_games(soup: &Html, body: &str) -> Option<Vec<RecentGame>> {
             icon_url: format!("https://opgg-static.akamaized.net/meta/images/lol/{version}/champion/{icon_key}.png?image=c_crop,h_103,w_103,x_9,y_9/q_auto:good,f_webp,w_80,h_80"),
             won,
         })
-    }).collect())
+    }).take(10).collect();
+    // Inline JSON-LD is a partial, mixed-queue list: no matching entries do
+    // not prove that this queue's history is empty.
+    (!games.is_empty()).then_some(games)
 }
 
 fn recent_games_list(value: &serde_json::Value) -> Option<&[serde_json::Value]> {
@@ -963,7 +968,7 @@ fn parse_opgg_action_page(response: &str) -> Option<OpggGamesPage> {
         let value = serde_json::from_str::<serde_json::Value>(json).ok()?;
         Some(OpggGamesPage {
             data: value.get("data")?.as_array()?.to_vec(),
-            meta: value.get("meta")?.clone(),
+            meta: serde_json::Value::Object(value.get("meta")?.as_object()?.clone()),
         })
     })
 }
@@ -1027,6 +1032,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inline_history_keeps_queues_separate_and_ignores_unlabelled_matches() {
+        let html = r##"
+        <img src="meta/images/lol/16.20.1/champion/Zeri.png">
+        <script type="application/ld+json">{"@type":"ItemList","@id":"#recent-games","itemListElement":[
+          {"item":{"additionalProperty":[{"name":"queueType","value":"SOLORANKED"},{"name":"champion","value":"Zeri"},{"name":"result","value":"WIN"}]}},
+          {"item":{"additionalProperty":[{"name":"queueType","value":"FLEXRANKED"},{"name":"champion","value":"Varus"},{"name":"result","value":"LOSE"}]}},
+          {"item":{"additionalProperty":[{"name":"champion","value":"Sona"},{"name":"result","value":"WIN"}]}}
+        ]}</script>"##;
+        let soup = Html::parse_document(html);
+        let solo = parse_recent_games(&soup, html, "SOLORANKED").unwrap();
+        let flex = parse_recent_games(&soup, html, "FLEXRANKED").unwrap();
+        assert_eq!(solo.len(), 1);
+        assert_eq!(solo[0].champion, "Zeri");
+        assert_eq!(flex.len(), 1);
+        assert_eq!(flex[0].champion, "Varus");
+        assert!(parse_recent_games(&soup, html, "ARAM").is_none());
+    }
+
+    #[test]
     fn unreadable_flex_does_not_inherit_the_profile_fetch_time() {
         let profile = RankProvenance {
             source: "OP.GG".into(),
@@ -1064,7 +1088,7 @@ mod tests {
           <img src="https://opgg-static.akamaized.net/meta/images/lol/16.20.1/champion/Zeri.png">
           <script type="application/ld+json">{"@graph":[
             {"@id":"#recent-games","@type":"ItemList","itemListElement":[
-              {"item":{"additionalProperty":[{"name":"champion","value":"Zeri"},{"name":"result","value":"WIN"}]}}
+              {"item":{"additionalProperty":[{"name":"queueType","value":"SOLORANKED"},{"name":"champion","value":"Zeri"},{"name":"result","value":"WIN"}]}}
             ]},
             {"@type":"Person","identifier":[{"name":"puuid","value":"fixture-puuid"}]}
           ]}</script>
