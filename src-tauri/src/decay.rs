@@ -34,8 +34,9 @@ const NO_TIER_CONFIRM: Duration = Duration::from_secs(5 * 60);
 pub fn spawn_watcher(app: AppHandle, shared: Arc<Shared>) {
     thread::spawn(move || {
         let mut no_tier = NoTier::default();
+        let mut first = true;
         loop {
-            thread::sleep(WATCH_INTERVAL);
+            if first { first = false; } else { thread::sleep(WATCH_INTERVAL); }
             if shared.login.is_exiting() {
                 break;
             }

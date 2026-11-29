@@ -7,12 +7,16 @@ use crate::models::{RankFetchError, RecentGame};
 use regex::Regex;
 use scraper::Html;
 use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(5);
 const ACTION_CACHE_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 const FAILED_RETRY_DELAY: Duration = Duration::from_secs(60);
 const ASSET_TIMEOUT: Duration = Duration::from_secs(3);
+const DISCOVERY_WORKERS: usize = 6;
+pub(super) const SOLO_QUEUE: &str = "SOLORANKED";
+pub(super) const FLEX_QUEUE: &str = "FLEXRANKED";
 
 #[derive(Default)]
 pub(super) struct GamesState {
@@ -62,7 +66,7 @@ impl RankFetcher {
         &self,
         body: &str,
         deadline: Instant,
-        mut fetch_bundle: impl FnMut(&str, Duration) -> Result<String, RankFetchError>,
+        fetch_bundle: impl Fn(&str, Duration) -> Result<String, RankFetchError> + Sync,
     ) -> Result<String, RankFetchError> {
         static SCRIPTS: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
@@ -114,18 +118,33 @@ impl RankFetcher {
                 return cached.result.clone();
             }
         }
-        let mut script_url = None;
-        let result = (|| {
-            for url in scripts.iter().rev() {
-                let timeout = remaining(deadline)?.min(ASSET_TIMEOUT);
-                let bundle = fetch_bundle(url, timeout)?;
-                if let Some(capture) = REFERENCE.captures(&bundle) {
-                    script_url = Some(url.clone());
-                    return Ok(capture[1].to_owned());
-                }
+        let next = AtomicUsize::new(0);
+        let found = AtomicBool::new(false);
+        let matched = Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..scripts.len().min(DISCOVERY_WORKERS) {
+                scope.spawn(|| loop {
+                    if found.load(Ordering::Relaxed) { break; }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(url) = scripts.iter().rev().nth(index) else { break };
+                    let Ok(timeout) = remaining(deadline) else { break };
+                    let Ok(bundle) = fetch_bundle(url, timeout.min(ASSET_TIMEOUT)) else { continue };
+                    if let Some(capture) = REFERENCE.captures(&bundle) {
+                        if let Ok(mut result) = matched.lock() {
+                            *result = Some((url.clone(), capture[1].to_owned()));
+                            found.store(true, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                });
             }
-            Err(RankFetchError::ParsingFailed)
-        })();
+        });
+        let matched = matched.into_inner().map_err(|_| RankFetchError::ProviderUnavailable)?;
+        let (script_url, result) = match matched {
+            Some((url, action)) => (Some(url), Ok(action)),
+            None if remaining(deadline).is_err() => (None, Err(RankFetchError::Timeout)),
+            None => (None, Err(RankFetchError::ParsingFailed)),
+        };
         *cache = Some(CachedGamesAction {
             build,
             script_url,
@@ -186,12 +205,12 @@ impl RankFetcher {
         std::thread::scope(|scope| {
             let solo = scope.spawn(|| {
                 self.fetch_recent_games_for_queue_with_action(
-                    url, region, &puuid, "RANKED_SOLO", &action,
+                    url, region, &puuid, SOLO_QUEUE, &action,
                 )
             });
             let flex = scope.spawn(|| {
                 self.fetch_recent_games_for_queue_with_action(
-                    url, region, &puuid, "RANKED_FLEX", &action,
+                    url, region, &puuid, FLEX_QUEUE, &action,
                 )
             });
             (
@@ -223,6 +242,9 @@ impl RankFetcher {
             {
                 payload[0]["endedAt"] = cursor.into();
                 page = self.request_opgg_games_with_action(url, &payload, deadline, action)?;
+                // A cursor proves older matches exist, but OP.GG may not return
+                // them. Keep cached history until the older page is readable.
+                if page.data.is_empty() { return Err(Reason::ResponseBody); }
             }
         }
         let games = parse_opgg_action_games(&page.data);
@@ -292,7 +314,7 @@ mod tests {
 
     fn profile(short_history: bool) -> String {
         let items = if short_history {
-            r#"{"item":{"additionalProperty":[{"name":"champion","value":"Zeri"},{"name":"result","value":"WIN"}]}}"#
+            r#"{"item":{"additionalProperty":[{"name":"queueType","value":"SOLORANKED"},{"name":"champion","value":"Zeri"},{"name":"result","value":"WIN"}]}}"#
         } else {
             ""
         };
@@ -370,7 +392,7 @@ mod tests {
                     assert_eq!(args[0]["region"], "kr");
                     assert!(matches!(
                         args[0]["gameType"].as_str(),
-                        Some("TOTAL" | "RANKED_SOLO" | "RANKED_FLEX")
+                        Some("TOTAL" | "SOLORANKED" | "FLEXRANKED")
                     ));
                     received.lock().unwrap().push(args);
                 }
@@ -407,6 +429,24 @@ mod tests {
                 .unwrap(),
             action
         );
+    }
+
+    #[test]
+    fn one_unavailable_bundle_does_not_prevent_discovery_in_another() {
+        let fetcher = RankFetcher::new();
+        let body = format!("{}<script src=\"https://c-lol-web.op.gg/test-build/_next/static/chunks/unavailable.js\"></script>", profile(false));
+        let result = fetcher.discover_get_games_action_with(
+            &body,
+            Instant::now() + HISTORY_TIMEOUT,
+            |url, _| {
+                if url.ends_with("unavailable.js") {
+                    Err(RankFetchError::Timeout)
+                } else {
+                    Ok(include_str!("../../tests/fixtures/opgg-actions.js").into())
+                }
+            },
+        );
+        assert_eq!(result.unwrap(), "409a2b9ca50d15e50a4dace93552e3a40113dc2753");
     }
 
     #[test]
@@ -538,6 +578,7 @@ mod tests {
             (503, "unavailable"),
             (200, "malformed"),
             (200, "1:{\"data\":[{\"new_schema\":true}],\"meta\":{}}"),
+            (200, "1:{\"data\":[],\"meta\":\"$undefined\"}"),
         ] {
             let fetcher = cached_fetcher();
             let (url, _, server) = server(
@@ -569,6 +610,23 @@ mod tests {
             assert_eq!(account.recent_games, saved);
             assert_eq!(account.ranked_stats.unwrap().wins, 47);
         }
+    }
+
+    #[test]
+    fn ranked_histories_use_opgg_queue_names() {
+        let fetcher = cached_fetcher();
+        let (url, requests, server) = server(
+            vec![("POST", 200, page(2)), ("POST", 200, page(3))],
+            Duration::ZERO,
+        );
+        let (solo, flex) = fetcher.fetch_recent_game_queues_from_opgg(&profile(false), &url, "kr");
+        assert!(solo.is_ok());
+        assert!(flex.is_ok());
+        server.join().unwrap();
+        let requests = requests.lock().unwrap();
+        let mut queues: Vec<_> = requests.iter().map(|request| request[0]["gameType"].as_str().unwrap()).collect();
+        queues.sort_unstable();
+        assert_eq!(queues, ["FLEXRANKED", "SOLORANKED"]);
     }
 
     #[test]
@@ -626,5 +684,17 @@ mod tests {
         }
         .apply_to(&mut account);
         assert!(account.recent_games.is_empty());
+    }
+
+    #[test]
+    fn unavailable_older_season_preserves_the_saved_history() {
+        let fetcher = cached_fetcher();
+        let (url, _, server) = server(vec![
+            ("POST", 200, "1:{\"data\":[],\"meta\":{\"last_game_created_at\":\"2026-09-16T16:56:07+09:00\"}}".into()),
+            ("POST", 200, page(0)),
+        ], Duration::ZERO);
+        let result = fetcher.fetch_recent_games_from_opgg(&profile(false), &url, "kr");
+        server.join().unwrap();
+        assert!(result.is_err());
     }
 }
