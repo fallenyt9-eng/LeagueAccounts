@@ -1,3 +1,5 @@
+import { api } from "./api";
+
 /** Decode the first screen, including CSS backgrounds and icon masks, offscreen. */
 export async function revealApp(): Promise<void> {
   // Recent-match portraits are lazy-loaded and can number ten per account.
@@ -28,6 +30,7 @@ export async function revealApp(): Promise<void> {
   document.body.classList.add("ready");
   document.body.setAttribute("aria-busy", "false");
   document.querySelector("#startup-loader")?.remove();
+  void api.appReady().catch(error => console.error("Update health could not be recorded", error));
 }
 
 export function failStartup(error: unknown): void {
