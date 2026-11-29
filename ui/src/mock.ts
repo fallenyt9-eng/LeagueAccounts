@@ -1,7 +1,7 @@
 // Development-only stand-in for the Tauri backend, used when the UI is opened
 // in a plain browser (`npm run dev`).
 // Never bundled into release builds. Everything lives only in memory.
-import { ApiError, api, events, keyId, parseAccountLine, type AccountView, type BulkAddResult, type Key, type LoginStep, type NewAccount, type RefreshDone, type Settings, type UpdateStatus } from "./api";
+import { ApiError, api, events, keyId, parseAccountLine, type AccountView, type BulkAddResult, type Key, type LoginStep, type LoginUpdate, type NewAccount, type RefreshDone, type Settings, type UpdateAccount, type UpdateStatus } from "./api";
 
 const lol = (tier: string, division: string, lp: string, finished = "Gold II", reached = finished) => ({
   tier,
@@ -11,6 +11,15 @@ const lol = (tier: string, division: string, lp: string, finished = "Gold II", r
   finishedLastSeason: finished,
 });
 const tft = (tier: string, division: string, lp: string, lastSet = "Unranked") => ({ tier, division, lp, lastSet });
+
+// Demo data: Diamond and above decay. One reading per urgency, read two days
+// ago so the cards show the countdown rather than the raw reading.
+const twoDaysAgo = Date.now() - 2 * 86_400_000;
+const demoDecay: Record<string, AccountView["decay"]> = {
+  mainacc01: { readAt: twoDaysAgo, seenAt: twoDaysAgo, solo: 11, flex: null },
+  gm_lux: { readAt: twoDaysAgo, seenAt: twoDaysAgo, solo: 4, flex: 14 },
+  scholarly: { readAt: twoDaysAgo, seenAt: twoDaysAgo, solo: 1, flex: null },
+};
 
 const sample: AccountView[] = [
   ["mainacc01", "Hextech Fox#EUW", "EUW", "412", "main", lol("Diamond", "II", "57", "Emerald I", "Diamond IV 12LP"), tft("Master", "", "142", "Diamond I")],
@@ -33,14 +42,20 @@ const sample: AccountView[] = [
   level: level as string,
   description: description as string,
   hasPassword: true,
+  // Demo data: half the accounts pin a language, the rest follow the client.
+  locale: (regionDisplay as string) === "TW" ? "zh_MY" : null,
+  // Demo data: the Vietnamese-region account shows the skip flag.
+  skipProfileUpdate: (regionDisplay as string) === "VN2",
   lol: lolRank as AccountView["lol"],
   tft: tftRank as AccountView["tft"],
   ban: accountId === "smurfy_tr" ? { until: Date.now() + (6 * 24 + 13) * 3_600_000 } : null,
+  decay: demoDecay[accountId as string] ?? null,
 }));
 
 type Handler<T> = (payload: T) => void;
 const listeners = {
   step: [] as Handler<LoginStep>[],
+  progress: [] as Handler<LoginUpdate | null>[],
   pending: [] as Handler<Key[]>[],
   update: [] as Handler<AccountView>[],
   done: [] as Handler<RefreshDone>[],
@@ -58,28 +73,24 @@ const settings: Settings = {
   launchGame: true,
   autoUpdate: true,
   uiScale: 100,
+  uiLanguage: "en",
   riotClientFound: true,
   tftInstalled: true,
 };
 
-// Updates: `?scene=updating` finds one at launch (the update screen),
-// `?scene=restart` installs one in the background (the restart notice).
+// Updates: `?scene=update` offers one at launch, `?scene=update-manual` one
+// that can't be installed here, `?scene=restart` one already installed.
 const release = { version: "3.1.0", name: "v3.1.0", url: "https://github.com/", notes: "", publishedAt: "" };
-let update: UpdateStatus = { phase: "checking", current: "3.0.3-dev", release: null, received: 0, total: 0, launch: true, seq: 1 };
+let update: UpdateStatus = { phase: "checking", current: "3.0.3-dev", release: null, received: 0, total: 0, installable: false, seq: 1 };
 const setUpdate = (change: Partial<UpdateStatus>) => {
   update = { ...update, ...change, seq: update.seq + 1 };
   listeners.status.forEach((handler) => handler(update));
 };
 /** About six seconds of simulated download, then installed. */
-function simulateInstall(launch: boolean): void {
+function simulateInstall(): void {
   const total = 14_680_064;
-  setUpdate({ phase: "downloading", release, received: 0, total, launch });
-  // At launch, start progressing once the update screen or the app is showing: a slow cold
-  // start must not reach the launch check after the install already finished (and restarted).
-  let shown = !launch;
+  setUpdate({ phase: "downloading", received: 0, total });
   const timer = setInterval(() => {
-    shown ||= document.querySelector("#startup-loader .update-screen") !== null || document.body.classList.contains("ready");
-    if (!shown) return;
     const received = Math.min(total, update.received + total / 30);
     setUpdate({ received });
     if (received < total) return;
@@ -90,14 +101,12 @@ function simulateInstall(launch: boolean): void {
 
 export function installMock(): void {
   const scene = new URLSearchParams(location.search).get("scene");
-  // This scene represents an update already found at launch. Seed that state
-  // before bootstrap: a cold Vite load may consume the launch-check hold before
-  // a delayed mock timer fires. Real backend state is also read at bootstrap.
-  if (scene === "updating") simulateInstall(true);
-  else setTimeout(() => {
-    if (scene === "restart") setUpdate({ phase: "ready", release, launch: false });
+  setTimeout(() => {
+    if (scene === "update") setUpdate({ phase: "available", release, installable: true });
+    else if (scene === "update-manual") setUpdate({ phase: "available", release, installable: false });
+    else if (scene === "restart") setUpdate({ phase: "ready", release, installable: true });
     else setUpdate({ phase: "upToDate", release: { ...release, version: "3.0.3" } });
-  }, scene === "restart" ? 1500 : 300);
+  }, 300);
   let accounts = structuredClone(sample);
   if (scene === "flex-ranks") {
     accounts = accounts.slice(0, 4);
@@ -147,24 +156,41 @@ export function installMock(): void {
   };
 
   Object.assign(api, {
-    bootstrap: async () => ({
+    bootstrap: async () => {
+      return {
       accounts,
-      regions: ["EUW", "EUNE", "NA", "KR", "TR", "BR"],
+      regions: ["EUW", "EUNE", "NA", "KR", "TR", "BR", "JP", "OCE", "RU", "LAN", "LAS", "ME", "SEA", "TW", "VN"],
+      locales: [
+        { code: "en_US", name: "English (United States)", homePageWorks: true, launchable: true },
+        { code: "zh_CN", name: "简体中文（中国大陆）", homePageWorks: false, launchable: false },
+        { code: "zh_MY", name: "简体中文（马来西亚）", homePageWorks: true, launchable: true },
+        { code: "zh_TW", name: "繁體中文（中國台灣）", homePageWorks: true, launchable: true },
+        { code: "ja_JP", name: "日本語", homePageWorks: true, launchable: true },
+        { code: "ko_KR", name: "한국어", homePageWorks: true, launchable: true },
+      ],
       version: "3.0.3-dev",
       loggingAvailable: true,
       loadError: null,
       settings,
       schedule: { enabled: true, intervalMinutes: 30, nextAt: Date.now() + 23 * 60_000, lastAt: Date.now() - 7 * 60_000, running: false },
-    }),
+      };
+    },
+    appReady: async () => false,
     getSettings: async () => settings,
     updateSettings: async (input: object) => Object.assign(settings, input),
     login: async (key: Key, _tft: boolean, _closeRunning: boolean, launchBanned: boolean) => {
       const ban = accounts.find((account) => keyId(account) === keyId(key))?.ban;
-      const steps: LoginStep[] = ["openClient", "waitAuth", "connect", "findWindow", "type", "confirm", "launchGame", "done"];
+      const steps: LoginStep[] = ["openClient", "signOut", "signIn", "launchGame", "updating", "launchGame", "done"];
       for (const step of steps) {
         if (ban && settings.launchGame && !launchBanned && step === "launchGame") throw new ApiError("account_banned", ban.until == null ? "" : String(ban.until));
         listeners.step.forEach((handler) => handler(step));
-        await wait(step === "waitAuth" || step === "confirm" ? 1400 : 700);
+        if (step === "updating") {
+          for (const percent of [18, 42, 67, 91]) {
+            listeners.progress.forEach((handler) => handler({ percent, remainingMs: (100 - percent) * 1200 }));
+            await wait(160);
+          }
+        }
+        await wait(step === "signIn" ? 1400 : 700);
       }
       return "signedIn";
     },
@@ -174,11 +200,14 @@ export function installMock(): void {
     checkUpdate: async () => {
       await wait(400);
       if (update.phase === "ready" || update.phase === "downloading") return update;
-      if (settings.autoUpdate) simulateInstall(false);
-      else setUpdate({ phase: "available", release, launch: false });
+      setUpdate({ phase: "available", release, installable: true });
       return update;
     },
-    updateIdle: async () => true,
+    installUpdate: async () => {
+      if (update.phase !== "available" || !update.installable) throw new ApiError("update_not_ready");
+      simulateInstall();
+      return update;
+    },
     restartToUpdate: async () => {
       if (update.phase !== "ready") throw new ApiError("update_not_ready");
       setUpdate({ phase: "restarting" });
@@ -197,6 +226,8 @@ export function installMock(): void {
         description: input.description,
         level: "",
         hasPassword: true,
+        locale: input.locale ?? null,
+        skipProfileUpdate: input.skipProfileUpdate ?? false,
         lol: lol("Unranked", "", "", "N/A"),
         tft: tft("Unranked", "", "", "N/A"),
       };
@@ -204,7 +235,7 @@ export function installMock(): void {
       if (account.name) setTimeout(() => fakeFetch([{ ...account, level: "30", lol: lol("Silver", "II", "45", "Bronze I") }]), 50);
       return account;
     },
-    multiAdd: async (text: string, region: string): Promise<BulkAddResult> => {
+    multiAdd: async (text: string, region: string, locale: string | null): Promise<BulkAddResult> => {
       let added = 0;
       const skippedLines: number[] = [];
       for (const [index, line] of text.split("\n").entries()) {
@@ -214,16 +245,21 @@ export function installMock(): void {
           skippedLines.push(index);
           continue;
         }
-        await api.addAccount({ ...input, region, description: "" });
+        await api.addAccount({ ...input, region, description: "", locale });
         added++;
       }
       return { added, skippedLines };
     },
-    updateAccount: async (key: Key, name: string, description: string) => {
+    updateAccount: async (key: Key, input: UpdateAccount) => {
       const account = find(key)!;
-      name = name.trim();
+      const name = input.name.trim();
       const renamed = account.name !== name;
-      Object.assign(account, { name, description });
+      Object.assign(account, {
+        name,
+        description: input.description,
+        locale: input.locale,
+        skipProfileUpdate: input.skipProfileUpdate ?? false,
+      });
       if (renamed) {
         Object.assign(account, { riotIdNotFound: false, level: "", lol: lol("Unranked", "", "", "N/A"), tft: tft("Unranked", "", "", "N/A") });
         const updated = name ? { ...account, level: "30", lol: lol("Silver", "II", "45", "Bronze I") } : { ...account };
@@ -244,9 +280,13 @@ export function installMock(): void {
     importData: async () => null,
     openProfile: async () => {},
     openLogsFolder: async () => {},
+    openHomeFixAuthor: async () => {},
+    setUiLanguage: async () => {},
+    openPenguLoader: async () => {},
   } satisfies typeof api);
   Object.assign(events, {
     onLoginStep: async (handler: Handler<LoginStep>) => (listeners.step.push(handler), unlisten()),
+    onLoginUpdate: async (handler: Handler<LoginUpdate | null>) => (listeners.progress.push(handler), unlisten()),
     onUpdateStatus: async (handler: Handler<UpdateStatus>) => (listeners.status.push(handler), unlisten()),
     onRefreshStarted: async () => unlisten(),
     onSchedule: async () => unlisten(),

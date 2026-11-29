@@ -1,6 +1,6 @@
 use std::process::Command;
 
-const DEFAULT_REPOSITORY: &str = "Tariolle/LeagueAccounts";
+const DEFAULT_REPOSITORY: &str = "fallenyt9-eng/LeagueAccounts";
 const REPOSITORY_ENV: &str = "LEAGUEACCOUNTS_UPDATE_REPOSITORY";
 
 fn repository_name(value: &str) -> Option<String> {

@@ -18,6 +18,15 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
   }
   const text = selector => page.$eval(selector, el => el.textContent);
   const count = () => page.$$eval("#accounts > .card", elements => elements.length);
+  async function menuAction(label) {
+    for (const item of await page.$$(".menu-item")) {
+      if (await item.evaluate(el => el.textContent.trim()) === label) {
+        await item.click();
+        return;
+      }
+    }
+    assert.fail(`Missing menu action: ${label}`);
+  }
   async function noHorizontalOverflow(selector) {
     assert.equal(await page.$eval(selector, el => el.scrollWidth <= el.clientWidth + 1), true, `${selector} overflows horizontally`);
   }
@@ -125,7 +134,7 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
         assert.deepEqual(distribution, expected.map(tier => [tier, "1"]));
       }
       await page.click('#accounts > .card:first-child [data-act="menu"]');
-      await page.click('.menu-item[data-index="1"]');
+      await menuAction("Edit");
       await page.waitForSelector('.modal [name="name"]');
       await page.$eval('.modal [name="name"]', el => { el.value = "Edited#DEV"; });
       await page.click('.modal [data-value="save"]');
@@ -139,6 +148,28 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
       assert.equal(await count(), 11);
       assert.doesNotMatch(await text("#accounts"), /Edited/);
       assert.equal(await page.$eval("html", el => el.dataset.mode), "lol");
+    });
+    await t.test("dismissing the Chinese language warning keeps the account editor and its draft", async () => {
+      await open();
+      await page.click('#accounts > .card:first-child [data-act="menu"]');
+      await menuAction("Edit");
+      await page.waitForSelector('.modal [name="description"]');
+      await page.$eval('.modal [name="description"]', el => { el.value = "unsaved description"; });
+      const previous = await page.$eval('.modal [name="locale"]', el => el.value);
+      for (const motion of ["no-preference", "reduce"]) {
+        await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: motion }]);
+        await page.select('.modal [name="locale"]', "zh_CN");
+        await page.waitForSelector('.modal[aria-label="Choose a game language"]');
+        assert.equal(await page.$$eval(".modal", elements => elements.length), 2);
+        await page.keyboard.press("Escape");
+        await page.waitForSelector('.modal[aria-label="Choose a game language"]', { hidden: true });
+        assert.equal(await page.$$eval(".modal", elements => elements.length), 1);
+        assert.equal(await page.$eval('.modal [name="description"]', el => el.value), "unsaved description");
+        assert.equal(await page.$eval('.modal [name="locale"]', el => el.value), previous);
+      }
+      await page.click('.modal [data-value="save"]');
+      await page.waitForSelector(".modal", { hidden: true });
+      assert.match(await text("#accounts > .card:first-child"), /unsaved description/);
     });
     await t.test("rank, region and search filters keep counts and reset in sync", async () => {
       await open();
@@ -266,10 +297,10 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
     });
     await t.test("client tooltips support focus, escaping, dismissal and removed owners", async () => {
       await open();
-      const selector = '#accounts > .card:first-child [data-act="copy-pass"]';
+      const selector = '#accounts > .card:first-child [data-act="copy-riot-id"]';
       await page.focus(selector);
       await page.waitForSelector('[role="tooltip"]');
-      assert.equal(await text('[role="tooltip"]'), "Copy password");
+      assert.equal(await text('[role="tooltip"]'), "Copy Riot ID");
       assert.equal(await page.$eval(selector, el => el.getAttribute("aria-describedby")), "client-tooltip");
       await page.keyboard.press("Escape");
       assert.equal(await page.$('[role="tooltip"]'), null);
@@ -282,6 +313,33 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
       assert.equal(bounds, true);
       await page.select("#region-filter", "EUW");
       await page.waitForSelector('[role="tooltip"]', { hidden: true });
+    });
+    await t.test("Diamond and above count rank decay down and explain it; other ranks and TFT show none", async () => {
+      await open();
+      const chips = () => page.$$eval("#accounts > .card", cards => Object.fromEntries(cards
+        .map(card => [card.querySelector(".game-name").textContent, card.querySelector(".chip-decay")])
+        .filter(([, chip]) => chip)
+        .map(([name, chip]) => [name, {
+          label: chip.textContent.trim(),
+          urgency: chip.className.replace("chip chip-decay", "").trim(),
+          tooltip: chip.dataset.tooltip,
+        }])));
+      // The demo readings are two days old, so each card has subtracted two days.
+      const decay = await chips();
+      assert.deepEqual(Object.keys(decay).sort(), ["Arcane Scholar", "Hextech Fox", "Lux Main"]);
+      assert.deepEqual([decay["Hextech Fox"].label, decay["Hextech Fox"].urgency], ["Decay in 9d", ""]);
+      assert.deepEqual([decay["Lux Main"].label, decay["Lux Main"].urgency], ["Decay in 2d", "is-soon"]);
+      assert.deepEqual([decay["Arcane Scholar"].label, decay["Arcane Scholar"].urgency], ["Decaying", "is-decaying"]);
+      const [queues, rules, read] = decay["Lux Main"].tooltip.split("\n");
+      assert.equal(queues, "Banked days before decay: Solo/Duo 2 · Flex 12");
+      assert.match(rules, /7 days in Diamond \(up to 28\) or 1 day in Master and above \(up to 14\)/);
+      assert.match(read, /^Read from the League client on .+\. Games played while League Accounts was closed/);
+      await page.hover("#accounts .chip-decay.is-soon");
+      await page.waitForSelector('[role="tooltip"]');
+      // The explanation keeps its lines instead of running them together.
+      assert.equal(await page.$eval('[role="tooltip"]', el => getComputedStyle(el).whiteSpace), "pre-line");
+      await page.click('.mode-btn[data-mode="tft"]');
+      assert.equal(await page.$$eval("#accounts .chip-decay", elements => elements.length), 0);
     });
     await t.test("adding an account without a Riot ID retains one-click login and the edit action", async () => {
       await open("add");
@@ -297,6 +355,34 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
       assert.match(await text("#accounts"), /No Riot ID associated/);
       assert.ok(await page.$("#accounts .rank-edit"));
       assert.equal(await page.$eval("#accounts .btn-play", el => el.disabled), false);
+    });
+    await t.test("the Vietnamese profile preference survives reopening and saving the editor", async () => {
+      await open("add");
+      await page.waitForSelector(".drawer");
+      await page.type('.drawer [name="accountId"]', "ui_vn_preference");
+      await page.type('.drawer [name="password"]', "synthetic-test-password");
+      await page.select('.drawer [data-panel="single"] [name="region"]', "VN");
+      const toggle = '.drawer [name="skipProfileUpdate"]';
+      assert.equal(await page.$eval(toggle, el => el.getClientRects().length > 0), true);
+      await page.click(toggle);
+      await page.select('.drawer [data-panel="single"] [name="locale"]', "zh_MY");
+      await page.click('.drawer [data-panel="single"] button[type="submit"]');
+      await page.waitForFunction(() => document.querySelectorAll("#accounts > .card").length === 12);
+      await page.click(".drawer [data-close]");
+      await page.waitForSelector(".drawer", { hidden: true });
+      await page.type("#search", "ui_vn_preference");
+      await page.click("#accounts .rank-edit");
+      await page.waitForSelector('.modal [name="skipProfileUpdate"]');
+      assert.equal(await page.$eval('.modal [name="skipProfileUpdate"]', el => el.checked), true);
+      await page.$eval('.modal [name="description"]', el => { el.value = "updated note"; });
+      await page.click('.modal [data-value="save"]');
+      await page.waitForSelector(".modal", { hidden: true });
+      await page.click("#accounts .rank-edit");
+      await page.waitForSelector('.modal [name="skipProfileUpdate"]');
+      assert.equal(await page.$eval('.modal [name="skipProfileUpdate"]', el => el.checked), true);
+      assert.equal(await page.$eval('.modal [name="locale"]', el => el.value), "zh_MY");
+      await page.keyboard.press("Escape");
+      await page.waitForSelector(".modal", { hidden: true });
     });
     await t.test("rank crests stay static on hover and focus; login respects reduced motion", async () => {
       await open();
@@ -314,6 +400,13 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
     await t.test("login progress follows completed steps without video or audio", async () => {
       await open("login");
       await page.waitForSelector(".login-overlay");
+      await page.waitForSelector(".login-update:not([hidden])");
+      const update = await page.$eval(".login-update", el => ({
+        percent: el.querySelector(".login-update-percent").textContent,
+        eta: el.querySelector(".login-update-eta").textContent,
+      }));
+      assert.match(update.percent, /\d+%$/);
+      assert.match(update.eta, /\d+:\d{2}/);
       assert.equal(await page.$$eval("video,audio", els => els.length), 0);
       await page.waitForFunction(() => Number(document.querySelector('[role="progressbar"]').getAttribute("aria-valuenow")) > 0);
       const progress = await page.$eval('[role="progressbar"]', el => ({
@@ -328,9 +421,61 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
       assert.equal(progress.current, progress.label);
       await page.waitForSelector(".login-overlay.is-success", { timeout: 15000 });
       assert.equal(await page.$$eval("video,audio", els => els.length), 0);
+      assert.equal(await page.$eval(".login-update", el => el.hidden), true);
       assert.equal(await page.$eval('[role="progressbar"]', el => el.getAttribute("aria-valuenow") === el.getAttribute("aria-valuemax")), true);
       await page.click('[data-login="close"]');
       await page.waitForSelector(".login-overlay", { hidden: true });
+    });
+    await t.test("a second patch replaces old progress and stays active until launch resumes", async () => {
+      await open();
+      const frames = await page.evaluate(async () => {
+        const { openLoginOverlay } = await import('/src/login.ts');
+        const overlay = openLoginOverlay({
+          account: { name: "Patch Tester", accountId: "patch-tester" },
+          tier: "Gold", viaRiot: true, closeLeague: false, launchGame: true,
+          onCancel() {},
+        });
+        const snapshot = () => {
+          const dialog = document.querySelector('.login-overlay');
+          const line = dialog.querySelector('.login-update');
+          const bar = dialog.querySelector('.login-progress');
+          return {
+            hidden: line.hidden || getComputedStyle(line).display === 'none',
+            percent: line.querySelector('.login-update-percent').textContent,
+            eta: line.querySelector('.login-update-eta').textContent,
+            active: [...dialog.querySelectorAll('.login-steps .active')].map(row => row.dataset.step),
+            label: dialog.querySelector('[data-step="launchGame"] .step-label').textContent,
+            current: bar.getAttribute('aria-valuetext'),
+            resolved: Number(bar.getAttribute('aria-valuenow')),
+          };
+        };
+        const frames = [];
+        for (const progress of [{ percent: 82, remainingMs: 42000 }, { percent: 17, remainingMs: 96000 }]) {
+          overlay.step('updating');
+          overlay.update(progress);
+          frames.push(snapshot());
+          overlay.step('launchGame');
+          overlay.update(null);
+          frames.push(snapshot());
+        }
+        overlay.close();
+        return frames;
+      });
+      assert.match(frames[0].percent, /82%$/);
+      assert.match(frames[0].eta, /0:42/);
+      assert.match(frames[2].percent, /17%$/);
+      assert.match(frames[2].eta, /1:36/);
+      for (const index of [0, 2]) {
+        assert.equal(frames[index].hidden, false);
+        assert.deepEqual(frames[index].active, ['launchGame']);
+        assert.equal(frames[index].current, frames[index].label);
+        assert.equal(frames[index].resolved, frames[0].resolved);
+      }
+      for (const index of [1, 3]) {
+        assert.equal(frames[index].hidden, true);
+        assert.equal(frames[index].current, frames[index].label);
+        assert.notEqual(frames[index].label, frames[index - 1].label);
+      }
     });
     await t.test("logging in anyway to a banned account launches the game", async () => {
       await open("banned");
@@ -419,6 +564,67 @@ test("account collection, client frames and silent motion", { timeout: 180000 },
       await page.waitForSelector("#schedule.running");
       await page.waitForSelector("#schedule:not(.running)", { timeout: 60000 });
       assert.equal(await page.$(".toast"), null);
+    });
+    await t.test("keyboard focus selects the actual account and void commands report success", async () => {
+      await open();
+      const target = await page.$eval('#accounts > .card:nth-child(2)', card => card.dataset.key);
+      await page.$eval('#accounts > .card:nth-child(2)', card => card.focus());
+      assert.equal(await page.$eval('#accounts > .selected', card => card.dataset.key), target);
+      await page.keyboard.press("Delete");
+      await page.waitForSelector('.modal [data-value="cancel"]');
+      assert.equal(await page.$eval('.modal [data-value="cancel"]', button => button === document.activeElement), true);
+      await page.keyboard.press("Enter");
+      await page.waitForSelector('.modal', { hidden: true });
+      assert.equal(await count(), 11);
+      await page.evaluate(async () => {
+        const { api } = await import('/src/api.ts');
+        window.__copiedId = null;
+        api.copyAccountId = async copied => { window.__copiedId = copied; };
+      });
+      await page.keyboard.down("Control");
+      await page.keyboard.press("c");
+      await page.keyboard.up("Control");
+      await page.waitForFunction(() => window.__copiedId !== null);
+      assert.equal(await page.evaluate(() => `${window.__copiedId.region}:${window.__copiedId.accountId}`), target);
+      await page.waitForFunction(() => [...document.querySelectorAll('.toast')].some(toast => /copied/i.test(toast.textContent)));
+      await page.keyboard.press("Delete");
+      await page.waitForSelector('.modal [data-value="delete"]');
+      await page.click('.modal [data-value="delete"]');
+      await page.waitForFunction(key => ![...document.querySelectorAll('#accounts > .card')].some(card => card.dataset.key === key), {}, target);
+      assert.equal(await count(), 10);
+    });
+    await t.test("a pending modal save cannot be duplicated or dismissed and failures allow retry", async () => {
+      await open();
+      await page.evaluate(async () => {
+        const { api, ApiError } = await import('/src/api.ts');
+        const save = api.updateAccount;
+        window.__saveCalls = 0;
+        api.updateAccount = async (key, input) => {
+          window.__saveCalls++;
+          if (window.__saveCalls === 1) {
+            await new Promise(resolve => { window.__finishSave = resolve; });
+            throw new ApiError('save_failed');
+          }
+          return save(key, input);
+        };
+      });
+      await page.click('#accounts > .card:first-child [data-act="menu"]');
+      await page.click('aria/Edit');
+      await page.waitForSelector('.modal [name="description"]');
+      await page.$eval('.modal [name="description"]', input => { input.value = "Committed only once"; });
+      await page.click('.modal [data-value="save"]');
+      await page.waitForFunction(() => window.__saveCalls === 1);
+      await page.keyboard.press("Enter");
+      await page.keyboard.press("Escape");
+      assert.notEqual(await page.$('.modal'), null);
+      assert.equal(await page.evaluate(() => window.__saveCalls), 1);
+      await page.evaluate(() => window.__finishSave());
+      await page.waitForFunction(() => !document.querySelector('.modal [data-value="save"]').disabled);
+      assert.doesNotMatch(await text('#accounts'), /Committed only once/);
+      await page.click('.modal [data-value="save"]');
+      await page.waitForSelector('.modal', { hidden: true });
+      assert.equal(await page.evaluate(() => window.__saveCalls), 2);
+      assert.match(await text('#accounts'), /Committed only once/);
     });
     assert.deepEqual(errors, []);
   } finally {

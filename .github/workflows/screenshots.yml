@@ -26,10 +26,15 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@v4
+      # Node from mise.toml.
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
-          node-version: 22
-          cache: npm
+          install_args: node
+      - uses: actions/cache@v5
+        with:
+          path: ~/AppData/Local/npm-cache
+          key: npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: npm-${{ runner.os }}-
       - name: Install ffmpeg
         run: choco install ffmpeg --no-progress -y
       - name: Install frontend dependencies
@@ -56,6 +61,12 @@ jobs:
           git switch -c "$branch"
           git commit -m "docs: refresh screenshots for $GITHUB_REF_NAME"
           git push origin "$branch"
-          gh pr create --base main --head "$branch" \
+          pr_url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
             --title "docs: refresh screenshots for $GITHUB_REF_NAME" \
-            --body "Captured by the [Screenshots workflow]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) with \`npm run screenshots\` (synthetic accounts). Check the demo GIF and stills, then merge or close."
+            --body "Captured by the [Screenshots workflow]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) with \`npm run screenshots\` (synthetic accounts). Check the demo GIF and stills, then merge or close.")
+          pr_number="${pr_url##*/}"
+          base=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr_number" --jq '.base.repo.full_name + ":" + .base.ref')
+          if [ "$base" != "$GITHUB_REPOSITORY:main" ]; then
+            echo "::error::Unexpected pull request destination: $base"
+            exit 1
+          fi

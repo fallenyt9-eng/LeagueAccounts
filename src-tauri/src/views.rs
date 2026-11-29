@@ -1,6 +1,6 @@
 //! Data shapes sent to the web interface. Passwords never appear here.
 
-use leagueaccounts::models::{Account, AccountKey, Ban, FlexRank, RankProvenance, RankedStats, RecentGame};
+use leagueaccounts::models::{Account, AccountKey, Ban, Decay, FlexRank, RankProvenance, RankedStats, RecentGame};
 use serde::{Deserialize, Serialize};
 
 /// A command failure the UI translates: a stable `code` plus an optional
@@ -84,11 +84,15 @@ pub struct AccountView {
     recent_games: Vec<RecentGame>,
     flex_recent_games: Vec<RecentGame>,
     has_password: bool,
+    /// Product locale this account starts the game in; `None` = Riot's choice.
+    locale: Option<String>,
+    skip_profile_update: bool,
     lol: LolView,
     tft: TftView,
     rank_provenance: Option<RankProvenance>,
     tft_provenance: Option<RankProvenance>,
     ban: Option<Ban>,
+    decay: Option<Decay>,
 }
 
 pub fn account_view(account: &Account) -> AccountView {
@@ -106,9 +110,12 @@ pub fn account_view(account: &Account) -> AccountView {
         recent_games: account.recent_games.clone(),
         flex_recent_games: account.flex_recent_games.clone(),
         has_password: !account.password.is_empty(),
+        locale: account.locale.clone(),
+        skip_profile_update: account.skip_profile_update,
         rank_provenance: account.rank_provenance.clone(),
         tft_provenance: account.tft_provenance.clone(),
         ban: account.ban,
+        decay: account.decay,
         lol: LolView {
             tier: account.tier.clone(),
             division: account.division.clone(),
@@ -122,5 +129,36 @@ pub fn account_view(account: &Account) -> AccountView {
             lp: account.tft.lp.clone(),
             last_set: account.tft.last_set.clone(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_responses_preserve_language_and_vn_preferences_without_passwords() {
+        let account = Account {
+            locale: Some("zh_MY".into()),
+            skip_profile_update: true,
+            password: "dummy-password".into(),
+            ..Account::default()
+        };
+        let json = serde_json::to_value(account_view(&account)).unwrap();
+        assert_eq!(json["locale"], "zh_MY");
+        assert_eq!(json["skipProfileUpdate"], true);
+        assert_eq!(json["hasPassword"], true);
+        assert!(json.get("password").is_none());
+    }
+
+    #[test]
+    fn account_responses_carry_decay_in_the_shape_the_interface_reads() {
+        let account = Account {
+            decay: Some(Decay { read_at: 42, seen_at: 42, solo: Some(9), flex: None, flex_decay_limit: None, games: Some(3) }),
+            ..Account::default()
+        };
+        let json = serde_json::to_value(account_view(&account)).unwrap();
+        assert_eq!(json["decay"], serde_json::json!({"readAt": 42, "seenAt": 42, "solo": 9, "flex": null, "flexDecayLimit": null, "games": 3}));
+        assert_eq!(serde_json::to_value(account_view(&Account::default())).unwrap()["decay"], serde_json::Value::Null);
     }
 }

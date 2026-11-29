@@ -545,7 +545,7 @@ mod tests {
                     ("GET", 200, profile(false)),
                     ("POST", status, body.into()),
                     ("POST", status, body.into()),
-                    ("GET", 200, "profile_icons/profileIcon6.jpg".into()),
+                    ("GET", 200, "profile_icons/profileIcon6.jpg \"entry\":null".into()),
                 ],
                 Duration::ZERO,
             );
