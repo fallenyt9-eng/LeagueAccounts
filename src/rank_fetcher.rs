@@ -5,6 +5,7 @@ use crate::models::{
 use html_escape::decode_html_entities;
 use regex::Regex;
 use scraper::{Html, Selector};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -35,6 +36,9 @@ pub struct RankFetcher {
     client: reqwest::blocking::Client,
     renewal: Arc<RenewalState>,
     games: Arc<GamesState>,
+    /// Set when the app is shutting down: no new renewal starts, and one
+    /// already running stops waiting, so the exit is not held up by it.
+    shutdown: Arc<AtomicBool>,
 }
 
 impl Default for RankFetcher {
@@ -45,6 +49,11 @@ impl Default for RankFetcher {
 
 impl RankFetcher {
     pub fn new() -> Self {
+        Self::with_shutdown(Arc::default())
+    }
+
+    /// A fetcher that stops renewing profiles once `shutdown` is set.
+    pub fn with_shutdown(shutdown: Arc<AtomicBool>) -> Self {
         let client = reqwest::blocking::Client::builder()
             .user_agent(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
@@ -60,7 +69,12 @@ impl RankFetcher {
             client,
             renewal: Arc::default(),
             games: Arc::default(),
+            shutdown,
         }
+    }
+
+    fn stopping(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
     }
 
     pub fn fetch_rank(&self, account: &Account) -> RankInfo {
@@ -318,8 +332,11 @@ impl RankFetcher {
         let mut body = self.fetch_page(url)?;
         let (mut rank, profile) = self.parse_document(&body)?;
         let mut provenance = sourced_provenance(profile.as_ref().and_then(|p| p.updated_at));
-        if let Some(profile) = profile.filter(|p| p.should_renew(mode, now_ms())) {
+        // A renewal takes several requests and waits: never start one during shutdown.
+        if let Some(profile) = profile.filter(|p| !self.stopping() && p.should_renew(mode, now_ms())) {
             match self.renew_profile(url, region, &body, &profile) {
+                // Shutting down: keep the profile as read rather than re-fetch it.
+                Ok(_) if self.stopping() => provenance.renewal_attempted = true,
                 Ok(finished_at) => {
                     provenance.renewal_attempted = true;
                     match self.fetch_page(url).and_then(|next| {
@@ -348,6 +365,8 @@ impl RankFetcher {
                         }
                     }
                 }
+                // Stopped for shutdown before anything was sent: not a failure.
+                Err(RenewalError::NotSent(_)) if self.stopping() => {}
                 Err(RenewalError::NotSent(error)) => provenance.error = Some(error),
                 Err(RenewalError::Failed(error)) => {
                     provenance.renewal_attempted = true;
@@ -1242,6 +1261,7 @@ mod tests {
         let fetcher = RankFetcher {
             renewal: Arc::default(),
             games: Arc::default(),
+            shutdown: Arc::default(),
             client: reqwest::blocking::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(5))
@@ -1253,6 +1273,7 @@ mod tests {
                 client: fetcher.client.clone(),
                 renewal: Arc::default(),
                 games: Arc::default(),
+                shutdown: Arc::default(),
             };
             assert_eq!(
                 fetcher
@@ -1299,6 +1320,7 @@ mod tests {
         let fetcher = RankFetcher {
             renewal: Arc::default(),
             games: Arc::default(),
+            shutdown: Arc::default(),
             client: reqwest::blocking::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(5))
@@ -1312,6 +1334,7 @@ mod tests {
                     client: fetcher.client.clone(),
                     renewal: Arc::default(),
                     games: Arc::default(),
+                    shutdown: Arc::default(),
                 };
                 let info = fetcher.fetch_rank_from_url(&url, "kr", RefreshMode::Manual);
                 assert_eq!(info.tier, "Error");
