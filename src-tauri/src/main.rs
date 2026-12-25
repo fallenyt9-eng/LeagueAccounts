@@ -975,15 +975,20 @@ async fn app_ready(state: AppState<'_>) -> CommandResult<bool> {
     }).await
 }
 
-fn main() {
-    startup_diagnostics::init();
-    logging::install_panic_hook();
-    let safe_panic_hook = std::panic::take_hook();
+fn install_diagnostic_panic_hook() {
+    if !startup_diagnostics::enabled() {
+        return;
+    }
+    let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         startup_diagnostics::checkpoint(Stage::Panic);
-        safe_panic_hook(info);
+        previous(info);
     }));
-    startup_diagnostics::checkpoint(if logging::init().is_ok() { Stage::CoreLogReady } else { Stage::CoreLogUnavailable });
+}
+
+fn main() {
+    startup_diagnostics::init();
+    install_diagnostic_panic_hook();
     startup_diagnostics::checkpoint(Stage::TauriBuildBegin);
     let result = tauri::Builder::default()
         // Must come first. A second launch (shortcut, Start menu, autostart while the
@@ -1035,6 +1040,14 @@ fn main() {
         ])
         .setup(move |app| {
             startup_diagnostics::checkpoint(Stage::SetupBegin);
+            logging::install_panic_hook();
+            install_diagnostic_panic_hook();
+            // A logging failure must not prevent users from opening their accounts.
+            startup_diagnostics::checkpoint(if logging::init().is_ok() {
+                Stage::CoreLogReady
+            } else {
+                Stage::CoreLogUnavailable
+            });
     startup_diagnostics::checkpoint(Stage::UpdateCleanupBegin);
     updater::finish_previous_update();
     startup_diagnostics::checkpoint(Stage::UpdateCleanupComplete);

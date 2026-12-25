@@ -1,9 +1,6 @@
 name: Diagnostic build (Windows)
 
 on:
-  push:
-    branches:
-      - diagnostic-startup-2026-11-06
   workflow_dispatch:
 
 permissions:
@@ -13,11 +10,10 @@ jobs:
   diagnostics:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
-          node-version: 22
-          cache: npm
+          install_args: node
       - name: Install stable Rust
         run: rustup toolchain install stable --profile minimal
       - name: Install dependencies
@@ -36,7 +32,7 @@ jobs:
           Copy-Item target/release/LeagueAccounts.exe diagnostic-dist/LeagueAccounts-Diagnostic.exe
           Copy-Item scripts/Run-LeagueAccounts-Diagnostic.ps1 diagnostic-dist/
           Copy-Item docs/diagnostic-startup.md diagnostic-dist/README.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: LeagueAccounts-Diagnostic-Windows
           path: diagnostic-dist/

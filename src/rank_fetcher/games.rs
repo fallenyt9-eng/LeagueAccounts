@@ -1,12 +1,13 @@
 //! Optional match-history overlay; rank renewal keeps its upstream implementation.
-use super::{
-    opgg_puuid, parse_opgg_action_games, parse_opgg_action_page, OpggGamesPage, RankFetcher,
-};
+use super::{parse_opgg_action_games, parse_opgg_action_page, OpggGamesPage, RankFetcher};
 use crate::logging::Reason;
 use crate::models::{RankFetchError, RecentGame};
 use regex::Regex;
+#[cfg(test)]
 use scraper::Html;
-use std::sync::{LazyLock, Mutex};
+#[cfg(test)]
+use super::opgg_puuid;
+use std::sync::{Condvar, LazyLock, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -14,14 +15,34 @@ const HISTORY_TIMEOUT: Duration = Duration::from_secs(5);
 const ACTION_CACHE_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 const FAILED_RETRY_DELAY: Duration = Duration::from_secs(60);
 const ASSET_TIMEOUT: Duration = Duration::from_secs(3);
+const STOP_POLL: Duration = Duration::from_millis(200);
 const DISCOVERY_WORKERS: usize = 6;
 pub(super) const SOLO_QUEUE: &str = "SOLORANKED";
 pub(super) const FLEX_QUEUE: &str = "FLEXRANKED";
 
 #[derive(Default)]
-pub(super) struct GamesState {
-    action: Mutex<Option<CachedGamesAction>>,
+struct GamesCache {
+    in_flight: bool,
+    cached: Option<CachedGamesAction>,
 }
+
+#[derive(Default)]
+pub(super) struct GamesState {
+    cache: Mutex<GamesCache>,
+    done: Condvar,
+}
+
+struct DiscoveryGuard<'a>(&'a GamesState);
+
+impl Drop for DiscoveryGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut cache) = self.0.cache.lock() {
+            cache.in_flight = false;
+            self.0.done.notify_all();
+        }
+    }
+}
+
 struct CachedGamesAction {
     build: String,
     script_url: Option<String>,
@@ -30,17 +51,36 @@ struct CachedGamesAction {
 }
 impl GamesState {
     fn invalidate(&self, action: &str) {
-        // Never wait behind another worker's network discovery just to discard
-        // an old action. That worker is already replacing the cached reference.
-        if let Ok(mut cache) = self.action.try_lock() {
-            if cache
+        if let Ok(mut state) = self.cache.lock() {
+            if state
+                .cached
                 .as_ref()
                 .is_some_and(|cached| cached.result.as_deref() == Ok(action))
             {
-                *cache = None;
+                state.cached = None;
             }
         }
     }
+}
+
+fn reusable_action(
+    cached: &CachedGamesAction,
+    build: &str,
+    scripts: &[String],
+) -> Option<Result<String, RankFetchError>> {
+    if cached.build != build {
+        return None;
+    }
+    let reusable = if cached.result.is_ok() {
+        cached.at.elapsed() < ACTION_CACHE_MAX_AGE
+            && cached
+                .script_url
+                .as_ref()
+                .is_some_and(|url| scripts.contains(url))
+    } else {
+        cached.at.elapsed() < FAILED_RETRY_DELAY
+    };
+    reusable.then(|| cached.result.clone())
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, RankFetchError> {
@@ -90,41 +130,48 @@ impl RankFetcher {
             .next()
             .unwrap_or_default()
             .to_owned();
-        let mut cache = loop {
-            match self.games.action.try_lock() {
-                Ok(cache) => break cache,
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    std::thread::sleep(remaining(deadline)?.min(Duration::from_millis(10)));
-                }
-                Err(std::sync::TryLockError::Poisoned(_)) => {
-                    return Err(RankFetchError::ProviderUnavailable);
-                }
-            }
-        };
-        // Time waiting for another worker's discovery is part of this optional
-        // lookup's budget, including when that worker has filled the cache.
-        remaining(deadline)?;
-        if let Some(cached) = &*cache {
-            let reusable = if cached.result.is_ok() {
-                cached.at.elapsed() < ACTION_CACHE_MAX_AGE
-                    && cached
-                        .script_url
-                        .as_ref()
-                        .is_some_and(|url| scripts.contains(url))
-            } else {
-                cached.at.elapsed() < FAILED_RETRY_DELAY
-            };
-            if cached.build == build && reusable {
-                return cached.result.clone();
-            }
+        if self.stopping() {
+            return Err(RankFetchError::Timeout);
         }
+        remaining(deadline)?;
+        let mut state = self
+            .games
+            .cache
+            .lock()
+            .map_err(|_| RankFetchError::ProviderUnavailable)?;
+        loop {
+            if self.stopping() {
+                return Err(RankFetchError::Timeout);
+            }
+            remaining(deadline)?;
+            if let Some(cached) = state.cached.as_ref() {
+                if let Some(result) = reusable_action(cached, &build, &scripts) {
+                    return result;
+                }
+            }
+            if !state.in_flight {
+                state.in_flight = true;
+                break;
+            }
+            let wait = remaining(deadline)?.min(STOP_POLL);
+            let (next, _) = self
+                .games
+                .done
+                .wait_timeout(state, wait)
+                .map_err(|_| RankFetchError::ProviderUnavailable)?;
+            state = next;
+        }
+        drop(state);
+        let guard = DiscoveryGuard(&self.games);
         let next = AtomicUsize::new(0);
         let found = AtomicBool::new(false);
         let matched = Mutex::new(None);
         std::thread::scope(|scope| {
             for _ in 0..scripts.len().min(DISCOVERY_WORKERS) {
                 scope.spawn(|| loop {
-                    if found.load(Ordering::Relaxed) { break; }
+                    if found.load(Ordering::Relaxed) || self.stopping() {
+                        break;
+                    }
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(url) = scripts.iter().rev().nth(index) else { break };
                     let Ok(timeout) = remaining(deadline) else { break };
@@ -140,17 +187,23 @@ impl RankFetcher {
             }
         });
         let matched = matched.into_inner().map_err(|_| RankFetchError::ProviderUnavailable)?;
+        let stopped = self.stopping();
         let (script_url, result) = match matched {
             Some((url, action)) => (Some(url), Ok(action)),
-            None if remaining(deadline).is_err() => (None, Err(RankFetchError::Timeout)),
+            None if stopped || remaining(deadline).is_err() => (None, Err(RankFetchError::Timeout)),
             None => (None, Err(RankFetchError::ParsingFailed)),
         };
-        *cache = Some(CachedGamesAction {
-            build,
-            script_url,
-            result: result.clone(),
-            at: Instant::now(),
-        });
+        if !stopped {
+            if let Ok(mut state) = self.games.cache.lock() {
+                state.cached = Some(CachedGamesAction {
+                    build,
+                    script_url,
+                    result: result.clone(),
+                    at: Instant::now(),
+                });
+            }
+        }
+        drop(guard);
         result
     }
 
@@ -184,7 +237,9 @@ impl RankFetcher {
         let action = self
             .discover_get_games_action(body, deadline)
             .map_err(|_| Reason::ResponseBody)?;
-        self.fetch_recent_games_for_queue_with_action(url, region, &puuid, game_type, &action)
+        self.fetch_recent_games_for_queue_with_action(
+            url, region, &puuid, game_type, &action, deadline,
+        )
     }
 
     pub(super) fn fetch_recent_game_queues_from_opgg(
@@ -192,25 +247,28 @@ impl RankFetcher {
         body: &str,
         url: &str,
         region: &str,
+        puuid: &str,
     ) -> (Result<Vec<RecentGame>, Reason>, Result<Vec<RecentGame>, Reason>) {
+        if self.stopping() {
+            return (Err(Reason::Timeout), Err(Reason::Timeout));
+        }
         let deadline = Instant::now() + HISTORY_TIMEOUT;
-        let soup = Html::parse_document(body);
-        let Some(puuid) = opgg_puuid(&soup) else {
-            return (Err(Reason::ProfileMissing), Err(Reason::ProfileMissing));
-        };
         let action = match self.discover_get_games_action(body, deadline) {
             Ok(action) => action,
             Err(_) => return (Err(Reason::ResponseBody), Err(Reason::ResponseBody)),
         };
+        if self.stopping() {
+            return (Err(Reason::Timeout), Err(Reason::Timeout));
+        }
         std::thread::scope(|scope| {
             let solo = scope.spawn(|| {
                 self.fetch_recent_games_for_queue_with_action(
-                    url, region, &puuid, SOLO_QUEUE, &action,
+                    url, region, puuid, SOLO_QUEUE, &action, deadline,
                 )
             });
             let flex = scope.spawn(|| {
                 self.fetch_recent_games_for_queue_with_action(
-                    url, region, &puuid, FLEX_QUEUE, &action,
+                    url, region, puuid, FLEX_QUEUE, &action, deadline,
                 )
             });
             (
@@ -227,14 +285,20 @@ impl RankFetcher {
         puuid: &str,
         game_type: &str,
         action: &str,
+        deadline: Instant,
     ) -> Result<Vec<RecentGame>, Reason> {
-        let deadline = Instant::now() + HISTORY_TIMEOUT;
+        if self.stopping() {
+            return Err(Reason::Timeout);
+        }
         let mut payload = serde_json::json!([{
             "locale": "en", "region": region, "puuid": puuid,
             "gameType": game_type, "endedAt": "", "champion": serde_json::Value::Null,
         }]);
         let mut page = self.request_opgg_games_with_action(url, &payload, deadline, action)?;
         if page.data.is_empty() {
+            if self.stopping() {
+                return Err(Reason::Timeout);
+            }
             if let Some(cursor) = page
                 .meta
                 .get("last_game_created_at")
@@ -283,7 +347,7 @@ impl RankFetcher {
             .header("Next-Action", action)
             .header(reqwest::header::ACCEPT, "text/x-component")
             .header(reqwest::header::CONTENT_TYPE, "text/plain;charset=UTF-8")
-            .header(reqwest::header::ORIGIN, "https://op.gg")
+            .header(reqwest::header::ORIGIN, "https://www.op.gg")
             .header(reqwest::header::REFERER, url)
             .body(payload.to_string())
             .timeout(remaining(deadline).map_err(|_| Reason::Timeout)?);
@@ -325,7 +389,7 @@ mod tests {
 
     fn cached_fetcher() -> RankFetcher {
         let fetcher = RankFetcher::new();
-        *fetcher.games.action.lock().unwrap() = Some(CachedGamesAction {
+        fetcher.games.cache.lock().unwrap().cached = Some(CachedGamesAction {
             build: "https://c-lol-web.op.gg/test-build".into(),
             script_url: Some(SCRIPT.into()),
             result: Ok("games".into()),
@@ -466,7 +530,7 @@ mod tests {
                 )
                 .is_err());
             server.join().unwrap();
-            assert!(fetcher.games.action.lock().unwrap().is_none());
+            assert!(fetcher.games.cache.lock().unwrap().cached.is_none());
             assert!(fetcher
                 .discover_get_games_action_with(
                     &profile(false),
@@ -491,18 +555,40 @@ mod tests {
     }
 
     #[test]
-    fn history_discovery_wait_is_bounded_while_another_worker_holds_the_cache() {
+    fn history_discovery_wait_is_bounded_while_another_worker_discovers() {
         let fetcher = cached_fetcher();
-        let _held = fetcher.games.action.lock().unwrap();
+        fetcher.games.cache.lock().unwrap().in_flight = true;
         fetcher.games.invalidate("games");
         assert_eq!(
             fetcher.discover_get_games_action_with(
                 &profile(false),
                 Instant::now() + Duration::from_millis(25),
-                |_, _| panic!("must not fetch without the cache permit")
+                |_, _| panic!("must not fetch while discovery is in flight")
             ),
             Err(RankFetchError::Timeout)
         );
+    }
+
+    #[test]
+    fn shutdown_aborts_history_lookup_without_making_requests() {
+        let shutdown = Arc::new(AtomicBool::new(true));
+        let fetcher = RankFetcher::with_shutdown(shutdown);
+        assert_eq!(
+            fetcher.discover_get_games_action_with(
+                &profile(false),
+                Instant::now() + HISTORY_TIMEOUT,
+                |_, _| panic!("shutdown must not request assets")
+            ),
+            Err(RankFetchError::Timeout)
+        );
+        let (solo, flex) = fetcher.fetch_recent_game_queues_from_opgg(
+            &profile(false),
+            "http://127.0.0.1:1",
+            "kr",
+            "fixture-puuid",
+        );
+        assert_eq!(solo, Err(Reason::Timeout));
+        assert_eq!(flex, Err(Reason::Timeout));
     }
 
     #[test]
@@ -519,9 +605,10 @@ mod tests {
         assert_eq!(
             fetcher
                 .games
-                .action
+                .cache
                 .lock()
                 .unwrap()
+                .cached
                 .as_ref()
                 .unwrap()
                 .result
@@ -529,7 +616,7 @@ mod tests {
                 .unwrap(),
             &reference
         );
-        fetcher.games.action.lock().unwrap().as_mut().unwrap().at =
+        fetcher.games.cache.lock().unwrap().cached.as_mut().unwrap().at =
             Instant::now() - ACTION_CACHE_MAX_AGE;
         assert!(fetcher
             .discover_get_games_action_with(&rotated, Instant::now() + HISTORY_TIMEOUT, |_, _| Ok(
@@ -544,7 +631,7 @@ mod tests {
             ),
             Err(RankFetchError::ParsingFailed)
         );
-        fetcher.games.action.lock().unwrap().as_mut().unwrap().at =
+        fetcher.games.cache.lock().unwrap().cached.as_mut().unwrap().at =
             Instant::now() - FAILED_RETRY_DELAY;
         assert!(fetcher
             .discover_get_games_action_with(&rotated, Instant::now() + HISTORY_TIMEOUT, |_, _| Ok(
@@ -619,7 +706,12 @@ mod tests {
             vec![("POST", 200, page(2)), ("POST", 200, page(3))],
             Duration::ZERO,
         );
-        let (solo, flex) = fetcher.fetch_recent_game_queues_from_opgg(&profile(false), &url, "kr");
+        let (solo, flex) = fetcher.fetch_recent_game_queues_from_opgg(
+            &profile(false),
+            &url,
+            "kr",
+            "fixture-puuid",
+        );
         assert!(solo.is_ok());
         assert!(flex.is_ok());
         server.join().unwrap();

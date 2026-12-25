@@ -129,8 +129,18 @@ pub fn is_release_url(url: &str) -> bool {
 
 /// Executables are downloaded only from `REPOSITORY`'s release assets.
 fn is_asset_url(url: &str) -> bool {
-    if url.starts_with(&format!("https://github.com/{REPOSITORY}/releases/download/")) {
-        return true;
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        let prefix = format!("/{REPOSITORY}/releases/download/");
+        if parsed.scheme() == "https"
+            && parsed.host_str() == Some("github.com")
+            && parsed.port().is_none()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && !url.contains("..")
+            && parsed.path().starts_with(&prefix)
+        {
+            return true;
+        }
     }
     #[cfg(debug_assertions)]
     if let Some(feed) = debug_feed() {
@@ -208,6 +218,13 @@ fn latest_release_from_pages(
     }
     let release_url = response.url().as_str().to_owned();
     let page = response.error_for_status()?.text()?;
+    if release_url
+        .split(['?', '#'])
+        .next()
+        .is_some_and(|clean| clean.trim_end_matches('/') == format!("https://github.com/{REPOSITORY}/releases"))
+    {
+        return Ok(None);
+    }
     let Some(tag) = release_tag(&release_url) else {
         return Err(UpdateError::Response);
     };
@@ -243,7 +260,7 @@ fn latest_release_from_pages(
     };
     let executable = asset_rows
         .as_deref()
-        .and_then(parse_expanded_executable)
+        .and_then(|html| parse_expanded_executable(html, tag))
         .and_then(|asset| {
             let response = client
                 .head(&asset.url)
@@ -287,7 +304,7 @@ struct ExpandedExecutable {
     sha256: String,
 }
 
-fn parse_expanded_executable(html: &str) -> Option<ExpandedExecutable> {
+fn parse_expanded_executable(html: &str, expected_tag: &str) -> Option<ExpandedExecutable> {
     static ROWS: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse("li.Box-row").expect("valid release asset row selector"));
     static LINKS: LazyLock<Selector> =
@@ -295,6 +312,7 @@ fn parse_expanded_executable(html: &str) -> Option<ExpandedExecutable> {
     static DIGEST: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"sha256:([0-9a-fA-F]{64})").expect("valid release digest regex")
     });
+    let expected_path = format!("/{REPOSITORY}/releases/download/{expected_tag}/{EXECUTABLE_ASSET}");
     let document = Html::parse_document(html);
     for row in document.select(&ROWS) {
         let link = row
@@ -313,12 +331,20 @@ fn parse_expanded_executable(html: &str) -> Option<ExpandedExecutable> {
         if !is_asset_url(&url) {
             continue;
         }
+        let Ok(parsed) = reqwest::Url::parse(&url) else {
+            continue;
+        };
+        if parsed.path() != expected_path {
+            continue;
+        }
         let text = row.text().collect::<String>();
-        let sha256 = DIGEST
-            .captures(&text)?
-            .get(1)?
-            .as_str()
-            .to_ascii_lowercase();
+        let Some(sha256) = DIGEST
+            .captures(&text)
+            .and_then(|caps| caps.get(1))
+            .map(|m| m.as_str().to_ascii_lowercase())
+        else {
+            continue;
+        };
         return Some(ExpandedExecutable { url, sha256 });
     }
     None
@@ -476,13 +502,32 @@ mod tests {
         let page = format!(
             r#"<ul><li class="Box-row"><a href="/{REPOSITORY}/releases/download/v3.4.1/LeagueAccounts.exe">LeagueAccounts.exe</a><span>{digest}</span></li><li class="Box-row"><a href="/{REPOSITORY}/releases/download/v3.4.1/Source.zip">Source.zip</a><span>{digest}</span></li></ul>"#
         );
-        let parsed = parse_expanded_executable(&page).unwrap();
+        let parsed = parse_expanded_executable(&page, "v3.4.1").unwrap();
         assert_eq!(
             parsed.url,
             format!("https://github.com/{REPOSITORY}/releases/download/v3.4.1/LeagueAccounts.exe")
         );
         assert_eq!(parsed.sha256, "a".repeat(64));
-        assert!(parse_expanded_executable(&page.replace(&digest, "sha512:bad")).is_none());
+        assert!(parse_expanded_executable(&page.replace(&digest, "sha512:bad"), "v3.4.1").is_none());
+        assert!(parse_expanded_executable(&page, "v3.5.0").is_none());
+
+        let traversal = format!(
+            "https://github.com/{REPOSITORY}/releases/download/../other/LeagueAccounts.exe"
+        );
+        assert!(!is_asset_url(&traversal));
+        assert!(!is_asset_url(&format!(
+            "https://github.com/{REPOSITORY}/releases/download/%2e%2e/other/LeagueAccounts.exe"
+        )));
+
+        let with_undigested_first = format!(
+            r#"<ul><li class="Box-row"><a href="/{REPOSITORY}/releases/download/v3.4.1/LeagueAccounts.exe">LeagueAccounts.exe</a></li><li class="Box-row"><a href="/{REPOSITORY}/releases/download/v3.4.1/LeagueAccounts.exe">LeagueAccounts.exe</a><span>{digest}</span></li></ul>"#
+        );
+        assert_eq!(
+            parse_expanded_executable(&with_undigested_first, "v3.4.1")
+                .unwrap()
+                .sha256,
+            "a".repeat(64)
+        );
     }
 
     fn asset(name: &str, url: &str, size: u64, digest: &str) -> serde_json::Value {

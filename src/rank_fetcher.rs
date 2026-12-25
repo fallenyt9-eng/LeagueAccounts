@@ -1,6 +1,7 @@
 use crate::logging::{self, Event, Reason};
 use crate::models::{
-    Account, FlexRank, Freshness, RankFetchError, RankInfo, RankProvenance, RankedStats, RecentGame, TftRank,
+    is_valid_champion_icon_url, Account, FlexRank, Freshness, RankFetchError, RankInfo,
+    RankProvenance, RankedStats, RecentGame, TftRank,
 };
 use html_escape::decode_html_entities;
 use regex::Regex;
@@ -330,7 +331,7 @@ impl RankFetcher {
         mode: RefreshMode,
     ) -> Result<RankInfo, Reason> {
         let mut body = self.fetch_page(url)?;
-        let (mut rank, profile) = self.parse_document(&body)?;
+        let (mut rank, profile, mut puuid) = self.parse_document(&body)?;
         let mut provenance = sourced_provenance(profile.as_ref().and_then(|p| p.updated_at));
         // A renewal takes several requests and waits: never start one during shutdown.
         if let Some(profile) = profile.filter(|p| !self.stopping() && p.should_renew(mode, now_ms())) {
@@ -344,8 +345,9 @@ impl RankFetcher {
                         body = next;
                         Ok(parsed)
                     }) {
-                        Ok((next, profile)) => {
+                        Ok((next, profile, next_puuid)) => {
                             rank = next;
+                            puuid = next_puuid;
                             provenance = sourced_provenance(profile.and_then(|p| p.updated_at));
                             provenance.renewal_attempted = true;
                             provenance.renewal_succeeded = provenance.freshness == Freshness::Fresh
@@ -374,18 +376,17 @@ impl RankFetcher {
                 }
             }
         }
-        let (solo_games, flex_games) = self.fetch_recent_game_queues_from_opgg(&body, url, region);
-        match solo_games {
-            Ok(games) => rank.recent_games = Some(games),
-            Err(_) if rank.recent_games.as_ref().is_some_and(Vec::is_empty) => {
-                // An empty inline list is only a placeholder when history could
-                // not be fetched; retain the account's previously saved games.
-                rank.recent_games = None;
+        if !self.stopping() && !self.renewal.rate_limited() {
+            if let Some(puuid) = puuid.as_deref() {
+                let (solo_games, flex_games) =
+                    self.fetch_recent_game_queues_from_opgg(&body, url, region, puuid);
+                if let Ok(games) = solo_games {
+                    rank.recent_games = Some(games);
+                }
+                if let Ok(games) = flex_games {
+                    rank.flex_recent_games = Some(games);
+                }
             }
-            Err(_) => {}
-        }
-        if let Ok(games) = flex_games {
-            rank.flex_recent_games = Some(games);
         }
         rank.flex_provenance = Some(flex_provenance(provenance.clone(), rank.flex.is_some()));
         if rank.tier == "Error" {
@@ -401,11 +402,14 @@ impl RankFetcher {
 
     /// Parse a fetched document independently of the network and renewal protocol.
     pub fn parse_profile(&self, body: &str) -> Result<RankInfo, Reason> {
-        self.parse_document(body).map(|(rank, _)| rank)
+        self.parse_document(body).map(|(rank, _, _)| rank)
     }
 
-    /// Decode once, then read both the standing and OP.GG's update metadata.
-    fn parse_document(&self, body: &str) -> Result<(RankInfo, Option<ProfileUpdate>), Reason> {
+    /// Decode once, then read standing, OP.GG's update metadata, and PUUID.
+    fn parse_document(
+        &self,
+        body: &str,
+    ) -> Result<(RankInfo, Option<ProfileUpdate>, Option<String>), Reason> {
         let decoded_payload = decode_html_entities(&body).replace("\\\"", "\"");
         if !decoded_payload.contains("profile_icons/profileIcon") {
             return Err(Reason::ProfileMissing);
@@ -427,7 +431,8 @@ impl RankFetcher {
         rank.reached_last_season = reached;
         rank.finished_last_season = finished;
         rank.riot_id_not_found = Some(false);
-        Ok((rank, ProfileUpdate::parse(&decoded_payload)))
+        let puuid = opgg_puuid(&soup);
+        Ok((rank, ProfileUpdate::parse(&decoded_payload), puuid))
     }
 
     /// Read only the profile's Flex section, excluding the top tier and history.
@@ -458,13 +463,22 @@ impl RankFetcher {
         rank.division = division;
         rank.lp = lp;
         // The first stats row belongs to the current rank, before Top tier.
-        static RECORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)\s*W\s*(\d+)\s*L\s*Win rate\s*(\d+)\s*%").expect("valid Flex record regex"));
+        static RECORD: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"([\d,]+)\s*W\s*([\d,]+)\s*L\s*Win rate\s*(\d{1,3})\s*%")
+                .expect("valid Flex record regex")
+        });
         if let Some(captures) = RECORD.captures(&text) {
-            let win_rate = captures[3].parse::<u8>().ok()?;
-            if win_rate <= 100 {
-                rank.ranked_stats = Some(RankedStats {
-                    wins: captures[1].parse().ok()?, losses: captures[2].parse().ok()?, win_rate,
-                });
+            let wins = captures[1].replace(',', "").parse::<u32>();
+            let losses = captures[2].replace(',', "").parse::<u32>();
+            let win_rate = captures[3].parse::<u8>();
+            if let (Ok(wins), Ok(losses), Ok(win_rate)) = (wins, losses, win_rate) {
+                if win_rate <= 100 {
+                    rank.ranked_stats = Some(RankedStats {
+                        wins,
+                        losses,
+                        win_rate,
+                    });
+                }
             }
         }
         let cells = Selector::parse("table tbody tr:first-child td").ok()?;
@@ -1007,9 +1021,13 @@ fn parse_opgg_action_games(data: &[serde_json::Value]) -> Vec<RecentGame> {
                 "LOSE" | "DEFEAT" => false,
                 _ => return None,
             };
+            let icon_url = champion.get("image_url")?.as_str()?;
+            if !is_valid_champion_icon_url(icon_url) {
+                return None;
+            }
             Some(RecentGame {
                 champion: name.to_owned(),
-                icon_url: champion.get("image_url")?.as_str()?.to_owned(),
+                icon_url: icon_url.to_owned(),
                 won,
             })
         })
@@ -1136,16 +1154,53 @@ mod tests {
     }
 
     #[test]
-    fn parses_opgg_match_action_rows_without_accepting_unknown_results() {
-        let response = concat!(
-            "0:{\"a\":\"$@1\",\"f\":\"\",\"b\":\"fixture\"}\n",
-            "1:{\"data\":[",
-            "{\"game_result\":\"VICTORY\",\"champion\":{\"name\":\"Zeri\",\"image_url\":\"https://example.test/Zeri.png\"}},",
-            "{\"game_result\":\"DEFEAT\",\"champion\":{\"name\":\"Varus\",\"image_url\":\"https://example.test/Varus.png\"}},",
-            "{\"game_result\":\"UNKNOWN\",\"champion\":{\"name\":\"Sona\",\"image_url\":\"https://example.test/Sona.png\"}}",
-            "],\"meta\":{\"last_game_created_at\":\"2026-09-15T19:45:01+09:00\"}}"
+    fn parses_flex_stats_with_commas_and_keeps_rank_when_win_rate_is_invalid() {
+        let html = r#"<aside><section>
+            <div><span>Ranked Flex</span></div>
+            <div><div><div><strong>Emerald II</strong><span>45 LP</span></div>1,024W 980L Win rate 51%</div></div>
+            <table><tbody><tr><td>S2025</td><td>Platinum I</td><td>80 LP</td></tr></tbody></table>
+        </section></aside>"#;
+        let flex = RankFetcher::new()
+            .parse_flex_rank(&Html::parse_document(html))
+            .unwrap();
+        assert_eq!(flex.tier, "Emerald");
+        assert_eq!(flex.division, "II");
+        assert_eq!(flex.lp, "45");
+        assert_eq!(
+            flex.ranked_stats,
+            Some(RankedStats {
+                wins: 1024,
+                losses: 980,
+                win_rate: 51,
+            })
         );
-        let page = parse_opgg_action_page(response).unwrap();
+
+        let bad_rate = html.replace("Win rate 51%", "Win rate 999%");
+        let flex = RankFetcher::new()
+            .parse_flex_rank(&Html::parse_document(&bad_rate))
+            .unwrap();
+        assert_eq!(flex.tier, "Emerald");
+        assert_eq!(flex.ranked_stats, None);
+    }
+
+    #[test]
+    fn parses_opgg_match_action_rows_without_accepting_unknown_results() {
+        let zeri_url = "https://opgg-static.akamaized.net/meta/images/lol/16.20.1/champion/Zeri.png";
+        let varus_url = "https://opgg-static.akamaized.net/meta/images/lol/16.20.1/champion/Varus.png";
+        let response = format!(
+            concat!(
+                "0:{{\"a\":\"$@1\",\"f\":\"\",\"b\":\"fixture\"}}\n",
+                "1:{{\"data\":[",
+                "{{\"game_result\":\"VICTORY\",\"champion\":{{\"name\":\"Zeri\",\"image_url\":\"{}\"}}}},",
+                "{{\"game_result\":\"DEFEAT\",\"champion\":{{\"name\":\"Varus\",\"image_url\":\"{}\"}}}},",
+                "{{\"game_result\":\"UNKNOWN\",\"champion\":{{\"name\":\"Sona\",\"image_url\":\"{}\"}}}},",
+                "{{\"game_result\":\"VICTORY\",\"champion\":{{\"name\":\"BadSvg\",\"image_url\":\"data:image/svg+xml,<svg></svg>\"}}}},",
+                "{{\"game_result\":\"VICTORY\",\"champion\":{{\"name\":\"Evil\",\"image_url\":\"https://evil.example/a.png\"}}}}",
+                "],\"meta\":{{\"last_game_created_at\":\"2026-09-15T19:45:01+09:00\"}}}}"
+            ),
+            zeri_url, varus_url, zeri_url
+        );
+        let page = parse_opgg_action_page(&response).unwrap();
         assert_eq!(
             page.meta["last_game_created_at"].as_str(),
             Some("2026-09-15T19:45:01+09:00")
@@ -1155,12 +1210,12 @@ mod tests {
             vec![
                 RecentGame {
                     champion: "Zeri".into(),
-                    icon_url: "https://example.test/Zeri.png".into(),
+                    icon_url: zeri_url.into(),
                     won: true,
                 },
                 RecentGame {
                     champion: "Varus".into(),
-                    icon_url: "https://example.test/Varus.png".into(),
+                    icon_url: varus_url.into(),
                     won: false,
                 },
             ]

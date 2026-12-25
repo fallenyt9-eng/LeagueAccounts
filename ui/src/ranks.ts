@@ -154,14 +154,21 @@ function observedAt(value: number | null | undefined, now: number): number | nul
 }
 
 /** Never use a successful page fetch as evidence of a recent source update. */
-export function rankObservation(account: AccountView, mode: Mode, now = Date.now()) {
-  const data = mode === "lol" ? account.rankProvenance : account.tftProvenance;
+export function rankObservation(
+  account: AccountView,
+  mode: Mode,
+  queue: "solo" | "flex" = "solo",
+  now = Date.now(),
+) {
+  const data = mode === "tft"
+    ? account.tftProvenance
+    : queue === "flex" ? account.flexProvenance : account.rankProvenance;
   const sourceAt = observedAt(data?.sourceUpdatedAt, now);
   const fetchedAt = observedAt(data?.fetchedAt, now);
   let status: RankStatus = "unknown";
   if (data?.error === "rate_limited") status = "rate_limited";
   else if (data?.error === "renewal_failed") status = "stale";
-  else if (data?.error || normalizeTier(rankOf(account, mode).tier) === "Error") status = "unavailable";
+  else if (data?.error || normalizeTier(rankOf(account, mode, queue).tier) === "Error") status = "unavailable";
   else if (data?.freshness === "stale") status = "stale";
   else if (data?.freshness === "fresh" && sourceAt && data.freshUntil != null && Number.isSafeInteger(data.freshUntil)) {
     status = now > data.freshUntil ? "stale" : "fresh";

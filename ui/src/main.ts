@@ -134,9 +134,11 @@ function historyLine(account: AccountView): string {
 }
 
 function cardSignature(account: AccountView, pending: boolean): string {
+  const flexStale = state.mode === "lol" && state.queue === "flex" && Boolean(account.flex) && flexRankMayBeOutdated(account);
   return JSON.stringify([
     account, state.mode, state.queue, pending, lang(), banChip(account), decayChip(account),
-    rankObservation(account, state.mode).status,
+    rankObservation(account, state.mode, state.queue).status,
+    flexStale,
   ]);
 }
 
@@ -166,8 +168,14 @@ function banChip(account: AccountView): string {
   return `<span class="chip chip-ban" data-tooltip="${esc(detail)}">${icon("alert", 11)}${esc(label)}</span>`;
 }
 
+function isSafePortraitUrl(url: string): boolean {
+  return url.startsWith("https://opgg-static.akamaized.net/meta/images/lol/")
+    || /^\/(?!\/)/.test(url);
+}
+
 function recentGamesLine(account: AccountView): string {
-  const recentGames = state.queue === "flex" ? account.flexRecentGames : account.recentGames;
+  const recentGames = (state.queue === "flex" ? account.flexRecentGames : account.recentGames)
+    ?.filter((game) => isSafePortraitUrl(game.iconUrl));
   if (state.mode !== "lol" || !recentGames?.length) return "";
   const games = recentGames.slice(0, 10).map((game) => {
     const result = game.won ? t("card.win") : t("card.loss");
@@ -262,9 +270,9 @@ function decayChip(account: AccountView): string {
 
 /** Where the rank comes from and when, in the rank's tooltip rather than on the card. */
 function rankTooltip(account: AccountView): string {
-  const { status, source, sourceAt, fetchedAt } = rankObservation(account, state.mode);
+  const { status, source, sourceAt, fetchedAt } = rankObservation(account, state.mode, state.queue);
   const label = status === "rate_limited" ? t("rank.limited")
-    : status === "unavailable" && normalizeTier(rankOf(account, state.mode).tier) !== "Error" ? t("rank.error")
+    : status === "unavailable" && normalizeTier(rankOf(account, state.mode, state.queue).tier) !== "Error" ? t("rank.error")
     : status === "stale" ? t("rank.stale") : "";
   return [
     label,

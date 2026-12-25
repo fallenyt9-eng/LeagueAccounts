@@ -2,7 +2,8 @@ use crate::credentials;
 use crate::locales;
 use crate::logging::{self, Event, Reason};
 use crate::models::{
-    Account, AccountKey, FlexRank, RankInfo, RankProvenance, RankedStats, RecentGame, TftRank,
+    is_valid_champion_icon_url, Account, AccountKey, FlexRank, RankInfo, RankProvenance,
+    RankedStats, RecentGame, TftRank,
 };
 use crate::rank_fetcher::RankProvider;
 use crate::utils::{accounts_file, region_display, sort_accounts, REGION_MAP};
@@ -610,8 +611,16 @@ impl AccountManager {
                 ranked_stats: item.ranked_stats,
                 flex: item.flex,
                 flex_provenance: item.flex_provenance,
-                recent_games: item.recent_games,
-                flex_recent_games: item.flex_recent_games,
+                recent_games: item
+                    .recent_games
+                    .into_iter()
+                    .filter(|game| is_valid_champion_icon_url(&game.icon_url))
+                    .collect(),
+                flex_recent_games: item
+                    .flex_recent_games
+                    .into_iter()
+                    .filter(|game| is_valid_champion_icon_url(&game.icon_url))
+                    .collect(),
                 reached_last_season: if item.reached_last_season.is_empty() {
                     "N/A".to_owned()
                 } else {
@@ -681,6 +690,11 @@ fn import_error(index: usize, problem: &str) -> Box<dyn Error + Send + Sync> {
 /// A renamed account no longer matches the Riot ID its ranks were fetched for.
 fn reset_rank(account: &mut Account) {
     account.riot_id_not_found = false;
+    account.flex = None;
+    account.flex_provenance = None;
+    account.ranked_stats = None;
+    account.recent_games.clear();
+    account.flex_recent_games.clear();
     RankInfo::unranked().apply_to(account);
 }
 
@@ -891,12 +905,12 @@ mod tests {
             }),
             recent_games: vec![RecentGame {
                 champion: "Zeri".into(),
-                icon_url: "https://example.test/Zeri.png".into(),
+                icon_url: "https://opgg-static.akamaized.net/meta/images/lol/16.20.1/champion/Zeri.png".into(),
                 won: true,
             }],
             flex_recent_games: vec![RecentGame {
                 champion: "Varus".into(),
-                icon_url: "https://example.test/Varus.png".into(),
+                icon_url: "https://opgg-static.akamaized.net/meta/images/lol/16.20.1/champion/Varus.png".into(),
                 won: false,
             }],
             ..Default::default()
@@ -1377,15 +1391,37 @@ mod tests {
         });
         account.recent_games = vec![RecentGame {
             champion: "Zeri".into(),
-            icon_url: "portrait.png".into(),
+            icon_url: "https://opgg-static.akamaized.net/meta/images/lol/16.20.1/champion/Zeri.png".into(),
             won: true,
+        }];
+        account.flex_recent_games = vec![RecentGame {
+            champion: "Varus".into(),
+            icon_url: "https://opgg-static.akamaized.net/meta/images/lol/16.20.1/champion/Varus.png".into(),
+            won: false,
         }];
         original.accounts.push(account.clone());
         let json = original.export_accounts().unwrap();
+        let mut with_bad_icons: serde_json::Value = serde_json::from_str(&json).unwrap();
+        with_bad_icons[0]["recent_games"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "champion": "Bad",
+                "iconUrl": "data:image/svg+xml,<svg></svg>",
+                "won": false
+            }));
+        with_bad_icons[0]["flex_recent_games"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "champion": "Evil",
+                "iconUrl": "https://evil.example/evil.png",
+                "won": true
+            }));
         let mut restored = test_manager(directory.path().join("restored.json"));
         assert_eq!(
             restored
-                .import_accounts_with(&json, &TestPasswords::default())
+                .import_accounts_with(&with_bad_icons.to_string(), &TestPasswords::default())
                 .unwrap(),
             (1, 0)
         );
@@ -1395,8 +1431,10 @@ mod tests {
         assert_eq!(saved[0].flex, account.flex);
         assert_eq!(restored.accounts[0].flex, account.flex);
         assert_eq!(saved[0].recent_games, account.recent_games);
+        assert_eq!(saved[0].flex_recent_games, account.flex_recent_games);
         assert_eq!(restored.accounts[0].ranked_stats, account.ranked_stats);
         assert_eq!(restored.accounts[0].recent_games, account.recent_games);
+        assert_eq!(restored.accounts[0].flex_recent_games, account.flex_recent_games);
         assert!(!std::fs::read_to_string(&restored.accounts_file)
             .unwrap()
             .contains("dummy-password"));
@@ -1414,6 +1452,75 @@ mod tests {
         assert_eq!(old_import.accounts[0].flex, None);
         assert!(old_import.accounts[0].recent_games.is_empty());
         assert_eq!(old_import.accounts[0].password, account.password);
+    }
+
+    #[test]
+    fn renaming_riot_id_clears_flex_stats_and_history_and_allows_older_flex_timestamp() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut manager = test_manager(directory.path().join("accounts.json"));
+        let mut account = test_account("rename-flex");
+        account.name = "Old#TAG".into();
+        account.flex = Some(FlexRank {
+            tier: "Diamond".into(),
+            division: "II".into(),
+            lp: "50".into(),
+            last_season: "Emerald I".into(),
+            ranked_stats: Some(RankedStats { wins: 20, losses: 10, win_rate: 67 }),
+        });
+        account.flex_provenance = Some(RankProvenance {
+            source: "OP.GG".into(),
+            source_updated_at: Some(9_000),
+            ..Default::default()
+        });
+        account.ranked_stats = Some(RankedStats { wins: 10, losses: 5, win_rate: 67 });
+        account.recent_games = vec![RecentGame {
+            champion: "Zeri".into(),
+            icon_url: "https://opgg-static.akamaized.net/meta/images/lol/16.20.1/champion/Zeri.png".into(),
+            won: true,
+        }];
+        account.flex_recent_games = account.recent_games.clone();
+        let key = account.key();
+        manager.accounts.push(account);
+
+        let (updated, renamed) = manager
+            .update_account_with(
+                &key,
+                AccountChanges {
+                    name: "New#TAG".into(),
+                    description: String::new(),
+                    locale: None,
+                    password: None,
+                    skip_profile_update: false,
+                },
+                &TestPasswords::default(),
+            )
+            .unwrap();
+        assert!(renamed);
+        assert_eq!(updated.flex, None);
+        assert_eq!(updated.flex_provenance, None);
+        assert_eq!(updated.ranked_stats, None);
+        assert!(updated.recent_games.is_empty());
+        assert!(updated.flex_recent_games.is_empty());
+
+        let mut after = updated;
+        RankInfo {
+            tier: "Gold".into(),
+            flex: Some(FlexRank {
+                tier: "Silver".into(),
+                division: "I".into(),
+                lp: "12".into(),
+                last_season: "Bronze I".into(),
+                ranked_stats: None,
+            }),
+            flex_provenance: Some(RankProvenance {
+                source: "OP.GG".into(),
+                source_updated_at: Some(1_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .apply_to(&mut after);
+        assert_eq!(after.flex.as_ref().unwrap().tier, "Silver");
     }
 
     #[test]

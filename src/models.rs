@@ -175,6 +175,20 @@ pub struct RecentGame {
     pub won: bool,
 }
 
+/// Only HTTPS champion portraits hosted under OP.GG's static asset path are accepted.
+pub fn is_valid_champion_icon_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.host_str() == Some("opgg-static.akamaized.net")
+        && parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.path().starts_with("/meta/images/lol/")
+        && !parsed.path().split('/').any(|segment| segment == "..")
+}
+
 impl Default for TftRank {
     fn default() -> Self {
         Self {
@@ -321,6 +335,11 @@ impl RankInfo {
         if !source_is_older(self.provenance.as_ref(), account.rank_provenance.as_ref()) {
             if let Some(not_found) = self.riot_id_not_found {
                 account.riot_id_not_found = not_found;
+                if not_found {
+                    account.flex = None;
+                    account.recent_games.clear();
+                    account.flex_recent_games.clear();
+                }
             }
             // A failed request must not replace the last known standing with
             // Unranked.
@@ -409,6 +428,59 @@ fn source_is_older(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn riot_id_not_found_clears_saved_flex_and_recent_games() {
+        let mut account = Account {
+            tier: "Diamond".into(),
+            flex: Some(FlexRank {
+                tier: "Platinum".into(),
+                division: "II".into(),
+                lp: "40".into(),
+                last_season: "Gold I".into(),
+                ranked_stats: None,
+            }),
+            recent_games: vec![RecentGame {
+                champion: "Zeri".into(),
+                icon_url: "https://opgg-static.akamaized.net/meta/images/lol/16.20.1/champion/Zeri.png".into(),
+                won: true,
+            }],
+            flex_recent_games: vec![RecentGame {
+                champion: "Varus".into(),
+                icon_url: "https://opgg-static.akamaized.net/meta/images/lol/16.20.1/champion/Varus.png".into(),
+                won: false,
+            }],
+            ..Default::default()
+        };
+        RankInfo {
+            riot_id_not_found: Some(true),
+            ..RankInfo::error()
+        }
+        .apply_to(&mut account);
+        assert!(account.riot_id_not_found);
+        assert_eq!(account.flex, None);
+        assert!(account.recent_games.is_empty());
+        assert!(account.flex_recent_games.is_empty());
+    }
+
+    #[test]
+    fn champion_icon_url_validation_rejects_disallowed_origins_and_traversal() {
+        assert!(is_valid_champion_icon_url(
+            "https://opgg-static.akamaized.net/meta/images/lol/16.20.1/champion/Zeri.png"
+        ));
+        for rejected in [
+            "data:image/svg+xml,<svg></svg>",
+            "https://evil.example/meta/images/lol/16.20.1/champion/Zeri.png",
+            "http://opgg-static.akamaized.net/meta/images/lol/16.20.1/champion/Zeri.png",
+            "https://opgg-static.akamaized.net:8443/meta/images/lol/16.20.1/champion/Zeri.png",
+            "https://user@opgg-static.akamaized.net/meta/images/lol/16.20.1/champion/Zeri.png",
+            "https://opgg-static.akamaized.net/meta/images/lol/../profile_icons/1.png",
+            "/league/ranks/iron.png",
+            "portrait.png",
+        ] {
+            assert!(!is_valid_champion_icon_url(rejected), "should reject {rejected}");
+        }
+    }
 
     #[test]
     fn flex_and_solo_results_advance_independently() {
