@@ -80,7 +80,6 @@ const en = {
   "decay.read": "Read from the League client on {date}. Games played while League Accounts was closed, or on another PC, count the next time this account opens League here.",
   "card.updateRiotId": "Update Riot ID",
   "card.login": "Log in",
-  "card.loginTitle": "Auto-login to the Riot Client (Ctrl+Shift+V)",
   "card.copyId": "Copy account ID",
   "card.copyPassword": "Copy password",
 
@@ -254,6 +253,7 @@ const en = {
   "login.step.verification": "Complete verification in Riot Client.",
   "err.riot_renderer_failed": "Could not connect to Riot’s login form. Please try again.",
   "err.riot_auth_rejected": "Riot rejected the sign-in. Check your credentials and try again.",
+  "err.riot_sign_in_failed": "Riot couldn't complete the sign-in. Try again, or sign in from the Riot Client to see why.",
   "err.riot_captcha_rejected": "Verification was rejected or cancelled. Please try again.",
   "err.riot_rate_limited": "Too many sign-in attempts. Please wait before trying again.",
   "err.login_busy": "A login is already in progress.",
@@ -350,6 +350,8 @@ const en = {
   "toast.usernameCopied": "Username copied",
   "card.copyRiotId": "Copy Riot ID",
   "toast.riotIdCopied": "Riot ID copied",
+  "phone.linked": "Has Phone linked",
+  "phone.detail": "A verified phone number is linked to this Riot account (required for Clash). Checked from the Riot Client when signed in.",
 };
 
 type MessageKey = keyof typeof en;
@@ -434,7 +436,6 @@ const tr: Dict = {
   "decay.read": "League istemcisinden {date} tarihinde okundu. League Accounts kapalıyken veya başka bir bilgisayarda oynanan maçlar, bu hesap burada League'i bir sonraki açışında sayılır.",
   "card.updateRiotId": "Riot ID güncelle",
   "card.login": "Giriş yap",
-  "card.loginTitle": "Riot Client'a otomatik giriş (Ctrl+Shift+V)",
   "card.copyId": "Hesap ID kopyala",
   "card.copyPassword": "Şifre kopyala",
 
@@ -608,6 +609,7 @@ const tr: Dict = {
   "login.step.verification": "Riot Client içindeki doğrulamayı tamamlayın.",
   "err.riot_renderer_failed": "Riot giriş formuna bağlanılamadı. Lütfen tekrar deneyin.",
   "err.riot_auth_rejected": "Riot girişi reddetti. Bilgilerinizi kontrol edip tekrar deneyin.",
+  "err.riot_sign_in_failed": "Riot girişi tamamlayamadı. Tekrar deneyin veya nedenini görmek için Riot Client üzerinden giriş yapın.",
   "err.riot_captcha_rejected": "Doğrulama reddedildi veya iptal edildi. Tekrar deneyin.",
   "err.riot_rate_limited": "Çok fazla giriş denemesi. Tekrar denemeden önce bekleyin.",
   "err.login_busy": "Bir giriş işlemi zaten devam ediyor.",
@@ -704,6 +706,8 @@ const tr: Dict = {
   "toast.usernameCopied": "Kullanıcı adı kopyalandı",
   "card.copyRiotId": "Riot ID'yi kopyala",
   "toast.riotIdCopied": "Riot ID kopyalandı",
+  "phone.linked": "Telefon bağlı",
+  "phone.detail": "Bu Riot hesabına doğrulanmış bir telefon numarası bağlı (Clash için gerekli). Oturum açıldığında Riot Client'tan kontrol edilir.",
 };
 
 const de: Dict = {
@@ -785,7 +789,6 @@ const de: Dict = {
   "decay.read": "Am {date} aus dem League-Client gelesen. Spiele, die bei geschlossenem League Accounts oder auf einem anderen PC gespielt wurden, zählen, sobald dieses Konto League hier wieder öffnet.",
   "card.updateRiotId": "Riot-ID aktualisieren",
   "card.login": "Anmelden",
-  "card.loginTitle": "Automatisch im Riot Client anmelden (Strg+Umschalt+V)",
   "card.copyId": "Konto-ID kopieren",
   "card.copyPassword": "Passwort kopieren",
 
@@ -959,6 +962,7 @@ const de: Dict = {
   "login.step.verification": "Schließe die Verifizierung im Riot Client ab.",
   "err.riot_renderer_failed": "Keine Verbindung zum Riot-Anmeldeformular. Bitte erneut versuchen.",
   "err.riot_auth_rejected": "Riot hat die Anmeldung abgelehnt. Prüfe deine Zugangsdaten.",
+  "err.riot_sign_in_failed": "Riot konnte die Anmeldung nicht abschließen. Versuche es erneut oder melde dich im Riot Client an, um den Grund zu sehen.",
   "err.riot_captcha_rejected": "Verifizierung abgelehnt oder abgebrochen. Bitte erneut versuchen.",
   "err.riot_rate_limited": "Zu viele Anmeldeversuche. Warte, bevor du es erneut versuchst.",
   "err.login_busy": "Eine Anmeldung läuft bereits.",
@@ -1055,6 +1059,8 @@ const de: Dict = {
   "toast.usernameCopied": "Benutzername kopiert",
   "card.copyRiotId": "Riot-ID kopieren",
   "toast.riotIdCopied": "Riot-ID kopiert",
+  "phone.linked": "Telefon verknüpft",
+  "phone.detail": "Mit diesem Riot-Konto ist eine bestätigte Telefonnummer verknüpft (für Clash erforderlich). Wird bei Anmeldung über den Riot Client geprüft.",
 };
 
 const es: Dict = {
@@ -1136,7 +1142,6 @@ const es: Dict = {
   "decay.read": "Leído del cliente de League el {date}. Las partidas jugadas con League Accounts cerrado, o en otro PC, cuentan la próxima vez que esta cuenta abra League aquí.",
   "card.updateRiotId": "Actualizar Riot ID",
   "card.login": "Iniciar sesión",
-  "card.loginTitle": "Inicio de sesión automático en Riot Client (Ctrl+Shift+V)",
   "card.copyId": "Copiar ID de cuenta",
   "card.copyPassword": "Copiar contraseña",
 
@@ -1310,6 +1315,7 @@ const es: Dict = {
   "login.step.verification": "Completa la verificación en Riot Client.",
   "err.riot_renderer_failed": "No se pudo conectar al formulario de Riot. Inténtalo de nuevo.",
   "err.riot_auth_rejected": "Riot rechazó el inicio de sesión. Comprueba tus credenciales.",
+  "err.riot_sign_in_failed": "Riot no pudo completar el inicio de sesión. Inténtalo de nuevo o inicia sesión en Riot Client para ver el motivo.",
   "err.riot_captcha_rejected": "Verificación rechazada o cancelada. Inténtalo de nuevo.",
   "err.riot_rate_limited": "Demasiados intentos. Espera antes de volver a intentarlo.",
   "err.login_busy": "Ya hay un inicio de sesión en curso.",
@@ -1406,6 +1412,8 @@ const es: Dict = {
   "toast.usernameCopied": "Nombre de usuario copiado",
   "card.copyRiotId": "Copiar Riot ID",
   "toast.riotIdCopied": "Riot ID copiado",
+  "phone.linked": "Teléfono vinculado",
+  "phone.detail": "Esta cuenta de Riot tiene un número de teléfono verificado vinculado (necesario para Clash). Se comprueba desde Riot Client al iniciar sesión.",
 };
 
 const fr: Dict = {
@@ -1487,7 +1495,6 @@ const fr: Dict = {
   "decay.read": "Lu dans le client League le {date}. Les parties jouées pendant que League Accounts était fermé, ou sur un autre PC, comptent la prochaine fois que ce compte ouvre League ici.",
   "card.updateRiotId": "Mettre à jour le Riot ID",
   "card.login": "Se connecter",
-  "card.loginTitle": "Connexion automatique au Riot Client (Ctrl+Maj+V)",
   "card.copyId": "Copier l'ID de compte",
   "card.copyPassword": "Copier le mot de passe",
 
@@ -1661,6 +1668,7 @@ const fr: Dict = {
   "login.step.verification": "Termine la vérification dans le Riot Client.",
   "err.riot_renderer_failed": "Impossible de se connecter au formulaire Riot. Réessaie.",
   "err.riot_auth_rejected": "Riot a refusé la connexion. Vérifie tes identifiants et réessaie.",
+  "err.riot_sign_in_failed": "Riot n'a pas pu terminer la connexion. Réessaie, ou connecte-toi depuis le Riot Client pour voir la raison.",
   "err.riot_captcha_rejected": "Vérification refusée ou annulée. Réessaie.",
   "err.riot_rate_limited": "Trop de tentatives de connexion. Patiente avant de réessayer.",
   "err.login_busy": "Une connexion est déjà en cours.",
@@ -1757,6 +1765,8 @@ const fr: Dict = {
   "toast.usernameCopied": "Nom d'utilisateur copié",
   "card.copyRiotId": "Copier le Riot ID",
   "toast.riotIdCopied": "Riot ID copié",
+  "phone.linked": "Téléphone lié",
+  "phone.detail": "Un numéro de téléphone vérifié est lié à ce compte Riot (requis pour Clash). Vérifié depuis le client Riot lors de la connexion.",
 };
 
 const pt: Dict = {
@@ -1838,7 +1848,6 @@ const pt: Dict = {
   "decay.read": "Lido do cliente do League em {date}. Partidas jogadas com o League Accounts fechado, ou noutro PC, contam na próxima vez que esta conta abrir o League aqui.",
   "card.updateRiotId": "Atualizar Riot ID",
   "card.login": "Iniciar sessão",
-  "card.loginTitle": "Início de sessão automático no Riot Client (Ctrl+Shift+V)",
   "card.copyId": "Copiar ID da conta",
   "card.copyPassword": "Copiar palavra-passe",
 
@@ -2012,6 +2021,7 @@ const pt: Dict = {
   "login.step.verification": "Conclui a verificação no Riot Client.",
   "err.riot_renderer_failed": "Não foi possível ligar ao formulário da Riot. Tenta novamente.",
   "err.riot_auth_rejected": "A Riot rejeitou o início de sessão. Verifica as credenciais.",
+  "err.riot_sign_in_failed": "A Riot não conseguiu concluir o início de sessão. Tenta novamente ou inicia sessão no Riot Client para ver o motivo.",
   "err.riot_captcha_rejected": "Verificação rejeitada ou cancelada. Tenta novamente.",
   "err.riot_rate_limited": "Demasiadas tentativas. Aguarda antes de tentar novamente.",
   "err.login_busy": "Já existe um início de sessão em curso.",
@@ -2108,6 +2118,8 @@ const pt: Dict = {
   "toast.usernameCopied": "Nome de utilizador copiado",
   "card.copyRiotId": "Copiar Riot ID",
   "toast.riotIdCopied": "Riot ID copiado",
+  "phone.linked": "Telefone vinculado",
+  "phone.detail": "Um número de telefone verificado está vinculado a esta conta Riot (necessário para o Clash). Verificado pelo Riot Client ao iniciar sessão.",
 };
 
 const zh: Dict = {
@@ -2184,7 +2196,6 @@ const zh: Dict = {
   "decay.read": "于 {date} 从英雄联盟客户端读取。League Accounts 未运行时或在其他设备上进行的对局，会在此账号下次在这里打开英雄联盟时计入。",
   "card.updateRiotId": "更新 Riot ID",
   "card.login": "登录",
-  "card.loginTitle": "自动登录Riot客户端（Ctrl+Shift+V）",
   "card.copyId": "复制账号 ID",
   "card.copyPassword": "复制密码",
   "rank.unranked": "未定级",
@@ -2347,6 +2358,7 @@ const zh: Dict = {
   "login.step.verification": "请在Riot客户端完成验证。",
   "err.riot_renderer_failed": "无法连接到拳头的登录表单，请重试。",
   "err.riot_auth_rejected": "Riot 拒绝了本次登录。请检查账号密码后重试。",
+  "err.riot_sign_in_failed": "Riot 无法完成本次登录。请重试，或直接在Riot客户端登录。",
   "err.riot_captcha_rejected": "验证被拒绝或已取消，请重试。",
   "err.riot_rate_limited": "登录尝试过于频繁，请稍后再试。",
   "err.login_busy": "已有登录正在进行中。",
@@ -2438,6 +2450,8 @@ const zh: Dict = {
   "toast.usernameCopied": "已复制用户名",
   "card.copyRiotId": "复制 Riot ID",
   "toast.riotIdCopied": "已复制 Riot ID",
+  "phone.linked": "已绑定手机",
+  "phone.detail": "此拳头账号已绑定并验证手机号（冠军杯赛所需）。登录时从 Riot 客户端自动检查。",
   "settings.scale": "界面大小",
   "err.riot_elevated": "Riot 客户端正在以管理员身份运行，本工具无法控制它。请关闭 Riot 客户端的“以管理员身份运行”，或以管理员身份启动本工具。",
   "err.riot_close_failed": "无法关闭 Riot 客户端。请手动关闭后重试。",
@@ -2518,7 +2532,6 @@ const zhTw: Dict = {
   "decay.read": "於 {date} 從英雄聯盟客戶端讀取。League Accounts 未執行時或在其他裝置上進行的對戰，會在此帳號下次在這裡開啟英雄聯盟時計入。",
   "card.updateRiotId": "更新 Riot ID",
   "card.login": "登入",
-  "card.loginTitle": "自動登入Riot客戶端（Ctrl+Shift+V）",
   "card.copyId": "複製帳號 ID",
   "card.copyPassword": "複製密碼",
   "rank.unranked": "未排名",
@@ -2681,6 +2694,7 @@ const zhTw: Dict = {
   "login.step.verification": "請在Riot客戶端完成驗證。",
   "err.riot_renderer_failed": "無法連線到拳頭的登入表單，請重試。",
   "err.riot_auth_rejected": "Riot 拒絕了這次登入。請檢查帳號密碼後重試。",
+  "err.riot_sign_in_failed": "Riot 無法完成這次登入。請重試，或直接在Riot客戶端登入。",
   "err.riot_captcha_rejected": "驗證被拒絕或已取消，請重試。",
   "err.riot_rate_limited": "登入嘗試過於頻繁，請稍後再試。",
   "err.login_busy": "已有登入正在進行中。",
@@ -2772,6 +2786,8 @@ const zhTw: Dict = {
   "toast.usernameCopied": "已複製用戶名",
   "card.copyRiotId": "複製 Riot ID",
   "toast.riotIdCopied": "已複製 Riot ID",
+  "phone.linked": "已綁定手機",
+  "phone.detail": "此 Riot 帳號已綁定並驗證手機號碼（Clash 所需）。登入時從 Riot 用戶端自動檢查。",
   "settings.scale": "介面大小",
   "err.riot_elevated": "Riot 用戶端正在以系統管理員身分執行，本工具無法控制它。請關閉 Riot 用戶端的「以系統管理員身分執行」，或以系統管理員身分啟動本工具。",
   "err.riot_close_failed": "無法關閉 Riot 用戶端。請手動關閉後重試。",

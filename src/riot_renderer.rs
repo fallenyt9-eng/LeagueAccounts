@@ -447,13 +447,38 @@ impl Drop for Renderer {
 }
 
 pub(super) fn auth_result(value: &str) -> Result<(), LoginError> {
-    match value {
-        "pending" | "success" | "verification" => Ok(()),
-        "captcha_rejected" => Err(LoginError::CaptchaRejected),
-        "rate_limited" => Err(LoginError::RateLimited),
-        "rejected" => Err(LoginError::AuthRejected),
-        _ => Err(LoginError::RendererFailed),
-    }
+    let reason = match value {
+        "pending" | "success" | "verification" => return Ok(()),
+        "captcha_rejected" => return Err(LoginError::CaptchaRejected),
+        "captcha_error" => {
+            logging::record(Event::AuthFailed, Reason::AuthCaptchaError);
+            return Err(LoginError::CaptchaRejected);
+        }
+        "captcha_expired" => {
+            logging::record(Event::AuthFailed, Reason::AuthCaptchaExpired);
+            return Err(LoginError::CaptchaRejected);
+        }
+        "rate_limited" => return Err(LoginError::RateLimited),
+        "auth_failure" => Reason::AuthFailure,
+        "invalid_request" => Reason::AuthInvalidRequest,
+        "service_unavailable" => Reason::AuthServiceUnavailable,
+        "other_error" => Reason::AuthOtherError,
+        "request_timeout" => Reason::AuthRequestTimeout,
+        "request_exception" => Reason::AuthRequestException,
+        "form_error_before_request" => Reason::AuthFormErrorBeforeRequest,
+        "login_unknown_before_request" => Reason::AuthLoginUnknownBeforeRequest,
+        "form_error_after_response" => Reason::AuthFormErrorAfterResponse,
+        "form_error_after_success" => Reason::AuthFormErrorAfterSuccess,
+        "form_error_after_mfa" => Reason::AuthFormErrorAfterMfa,
+        _ => return Err(LoginError::RendererFailed),
+    };
+    logging::record(Event::AuthFailed, reason);
+    // Only `auth_failure` means that Riot checked the credentials.
+    Err(match reason {
+        Reason::AuthFailure => LoginError::AuthRejected,
+        Reason::AuthInvalidRequest => LoginError::InvalidRequest,
+        _ => LoginError::SignInFailed,
+    })
 }
 
 /// Record which renderer step failed. The login result is logged separately,
@@ -485,6 +510,27 @@ pub(super) fn fill_failure(value: &Value) -> Reason {
     }
 }
 
+/// Extra sign-ins after Riot answers `invalid_request`.
+const MAX_RETRIES: u32 = 2;
+
+/// Repeat only a sign-in Riot refused with `invalid_request`. Every other
+/// answer, above all rejected credentials or a rate limit, is final.
+/// `sign_in` receives whether it is a retry.
+fn retry_invalid_request(
+    cancel: &AtomicBool,
+    mut sign_in: impl FnMut(bool) -> Result<(), LoginError>,
+) -> Result<(), LoginError> {
+    let mut retries = 0;
+    loop {
+        let result = sign_in(retries > 0);
+        if result != Err(LoginError::InvalidRequest) || retries == MAX_RETRIES {
+            return result;
+        }
+        check_cancelled(cancel)?;
+        retries += 1;
+    }
+}
+
 pub(super) fn sign_in(
     renderer: &mut Renderer,
     username: &str,
@@ -496,11 +542,32 @@ pub(super) fn sign_in(
         return Err(LoginError::AuthRejected);
     }
     check_cancelled(cancel)?;
-    let service = renderer.service.clone();
     progress(LoginStep::SignIn);
     renderer.ensure_controllable()?;
-    renderer.service_args = service_args(&service)?;
+    renderer.service_args = service_args(&renderer.service)?;
     renderer.restore_needed = true;
+    retry_invalid_request(cancel, |retry| {
+        if retry {
+            // Riot's session stays in an error state behind a modal, so
+            // submitting again in the same window is not enough.
+            logging::record(Event::LoginRetried, Reason::AuthInvalidRequest);
+            renderer.close_debugger()?;
+            progress(LoginStep::SignIn);
+        }
+        sign_in_once(renderer, username, password, progress, cancel)
+    })
+}
+
+/// Restart the client and submit its login form once.
+fn sign_in_once(
+    renderer: &mut Renderer,
+    username: &str,
+    password: &str,
+    progress: &mut dyn FnMut(LoginStep),
+    cancel: &AtomicBool,
+) -> Result<(), LoginError> {
+    let service = renderer.service.clone();
+    renderer.normal = None;
     stop_client(&service, cancel)?;
     (renderer.service_start)(&service, true, &renderer.service_args)?;
     let start = Instant::now();
@@ -1072,7 +1139,6 @@ mod tests {
             assert_eq!(auth_result(state), Ok(()));
         }
         for (state, error) in [
-            ("rejected", LoginError::AuthRejected),
             ("captcha_rejected", LoginError::CaptchaRejected),
             ("rate_limited", LoginError::RateLimited),
             ("changed", LoginError::RendererFailed),
@@ -1080,6 +1146,79 @@ mod tests {
         ] {
             assert_eq!(auth_result(state), Err(error));
         }
+    }
+
+    #[test]
+    fn auth_diagnostics_only_log_known_categories() {
+        for (state, expected) in [
+            ("auth_failure", LoginError::AuthRejected),
+            ("invalid_request", LoginError::InvalidRequest),
+            ("service_unavailable", LoginError::SignInFailed),
+            ("other_error", LoginError::SignInFailed),
+            ("request_timeout", LoginError::SignInFailed),
+            ("request_exception", LoginError::SignInFailed),
+            ("form_error_before_request", LoginError::SignInFailed),
+            ("login_unknown_before_request", LoginError::SignInFailed),
+            ("captcha_error", LoginError::CaptchaRejected),
+            ("captcha_expired", LoginError::CaptchaRejected),
+            ("form_error_after_response", LoginError::SignInFailed),
+            ("form_error_after_success", LoginError::SignInFailed),
+            ("form_error_after_mfa", LoginError::SignInFailed),
+        ] {
+            let log = logging::capture(|| {
+                assert_eq!(auth_result(state), Err(expected));
+                assert_eq!(auth_result("private-data"), Err(LoginError::RendererFailed));
+            });
+            assert!(log.contains(&format!("event=auth_failed reason={state} ")));
+            assert!(!log.contains("private-data"));
+        }
+    }
+
+    #[test]
+    fn only_an_invalid_request_is_retried_and_only_a_bounded_number_of_times() {
+        let cancel = AtomicBool::new(false);
+        // Each answer Riot gives, in order, and the attempts that consumed one.
+        let run = |answers: &[Result<(), LoginError>]| {
+            let mut attempts = Vec::new();
+            let result = retry_invalid_request(&cancel, |retry| {
+                attempts.push(retry);
+                answers[attempts.len() - 1]
+            });
+            (result, attempts)
+        };
+        let invalid = Err(LoginError::InvalidRequest);
+        assert_eq!(run(&[Ok(())]), (Ok(()), vec![false]));
+        assert_eq!(run(&[invalid, Ok(())]), (Ok(()), vec![false, true]));
+        assert_eq!(run(&[invalid; 3]), (invalid, vec![false, true, true]));
+        // A final answer ends the login even after a retry.
+        assert_eq!(
+            run(&[invalid, Err(LoginError::AuthRejected)]),
+            (Err(LoginError::AuthRejected), vec![false, true]),
+        );
+        for error in [
+            LoginError::AuthRejected,
+            LoginError::SignInFailed,
+            LoginError::CaptchaRejected,
+            LoginError::RateLimited,
+            LoginError::RendererFailed,
+            LoginError::AccountMismatch,
+            LoginError::Timeout,
+        ] {
+            assert_eq!(run(&[Err(error)]), (Err(error), vec![false]), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn cancelling_a_refused_sign_in_prevents_its_retry() {
+        let cancel = AtomicBool::new(false);
+        let mut attempts = 0;
+        let result = retry_invalid_request(&cancel, |_| {
+            attempts += 1;
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(LoginError::InvalidRequest)
+        });
+        assert_eq!(result, Err(LoginError::Cancelled));
+        assert_eq!(attempts, 1);
     }
 
     #[test]

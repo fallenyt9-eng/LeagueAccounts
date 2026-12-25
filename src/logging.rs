@@ -45,6 +45,9 @@ pub enum Event {
     LoginWaiting,
     LoginCompleted,
     LoginFailed,
+    AuthFailed,
+    /// A refused sign-in is being repeated with a fresh Riot Client.
+    LoginRetried,
     LoginCancelled,
     RiotRestoreFailed,
     /// Which step of the Riot renderer login failed, before `LoginFailed`.
@@ -90,6 +93,8 @@ impl Event {
             Self::LoginWaiting => "login_waiting",
             Self::LoginCompleted => "login_completed",
             Self::LoginFailed => "login_failed",
+            Self::AuthFailed => "auth_failed",
+            Self::LoginRetried => "login_retried",
             Self::LoginCancelled => "login_cancelled",
             Self::RiotRestoreFailed => "riot_restore_failed",
             Self::RendererStepFailed => "renderer_step_failed",
@@ -113,6 +118,7 @@ impl Event {
             | Self::LoginStarted
             | Self::LoginProgress
             | Self::LoginWaiting
+            | Self::LoginRetried
             | Self::LoginCompleted
             | Self::LoginCancelled
             | Self::RankRefreshStarted
@@ -152,7 +158,21 @@ pub enum Reason {
     RendererApiLost,
     RendererStatus,
     AuthRejected,
+    AuthFailure,
+    AuthInvalidRequest,
+    AuthServiceUnavailable,
+    AuthOtherError,
+    AuthRequestTimeout,
+    AuthRequestException,
+    AuthFormErrorBeforeRequest,
+    AuthLoginUnknownBeforeRequest,
+    AuthCaptchaError,
+    AuthCaptchaExpired,
+    AuthFormErrorAfterResponse,
+    AuthFormErrorAfterSuccess,
+    AuthFormErrorAfterMfa,
     CaptchaRejected,
+    SignInFailed,
     RiotClient,
     PreviousWindow,
     CloseLeague,
@@ -249,7 +269,21 @@ impl Reason {
             Self::RendererApiLost => "renderer_api_lost",
             Self::RendererStatus => "renderer_status",
             Self::AuthRejected => "auth_rejected",
+            Self::AuthFailure => "auth_failure",
+            Self::AuthInvalidRequest => "invalid_request",
+            Self::AuthServiceUnavailable => "service_unavailable",
+            Self::AuthOtherError => "other_error",
+            Self::AuthRequestTimeout => "request_timeout",
+            Self::AuthRequestException => "request_exception",
+            Self::AuthFormErrorBeforeRequest => "form_error_before_request",
+            Self::AuthLoginUnknownBeforeRequest => "login_unknown_before_request",
+            Self::AuthCaptchaError => "captcha_error",
+            Self::AuthCaptchaExpired => "captcha_expired",
+            Self::AuthFormErrorAfterResponse => "form_error_after_response",
+            Self::AuthFormErrorAfterSuccess => "form_error_after_success",
+            Self::AuthFormErrorAfterMfa => "form_error_after_mfa",
             Self::CaptchaRejected => "captcha_rejected",
+            Self::SignInFailed => "sign_in_failed",
             Self::RiotClient => "riot_client",
             Self::PreviousWindow => "previous_window",
             Self::CloseLeague => "close_league",
